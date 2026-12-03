@@ -1,0 +1,121 @@
+package backend
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sync"
+
+	"github.com/jiamadi/acpcli/internal/acp"
+)
+
+const (
+	ApprovalAsk  = "ask"
+	ApprovalEdit = "edit"
+	ApprovalFull = "full"
+)
+
+// Approval is how one backend applies an acpcli approval level.
+// Args are appended to Command. Mode is sent with session/set_config_option.
+// Auto answers session/request_permission without showing it to the client.
+type Approval struct {
+	Level string
+	Args  []string
+	Mode  string
+	Auto  bool
+}
+
+type Definition struct {
+	ID, Name  string
+	Command   []string
+	Run       func(context.Context, string, io.Reader, io.Writer) error
+	Approvals map[string]Approval
+	Approval  Approval
+}
+
+// Process owns one adapter runtime and its ACP transport.
+type Process struct {
+	Peer      *acp.Peer
+	Context   context.Context
+	cancel    context.CancelFunc
+	stop      func()
+	wait      func() error
+	stdin     io.WriteCloser
+	stdout    io.ReadCloser
+	closeOnce sync.Once
+}
+
+func (p *Process) Close() {
+	p.closeOnce.Do(func() {
+		p.cancel()
+		if p.stop != nil {
+			p.stop()
+		}
+		_ = p.stdin.Close()
+		_ = p.stdout.Close()
+	})
+}
+
+func (p *Process) Serve(handle func(acp.Message)) error {
+	err := p.Peer.Read(handle)
+	p.Close()
+	if runErr := p.wait(); runErr != nil && !errors.Is(runErr, context.Canceled) && p.stop == nil {
+		return runErr
+	}
+	return err
+}
+
+func Start(ctx context.Context, cwd string, b *Definition) (*Process, error) {
+	if len(b.Command) == 0 && b.Run != nil {
+		return startEmbedded(ctx, filepath.Clean(cwd), b), nil
+	}
+	if len(b.Command) == 0 || b.Command[0] == "" {
+		return nil, fmt.Errorf("%s has no executable", b.ID)
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(ctx, b.Command[0], b.Command[1:]...)
+	cmd.Dir = filepath.Clean(cwd)
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdin.Close()
+		cancel()
+		return nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		cancel()
+		return nil, err
+	}
+	return &Process{Peer: acp.NewPeer(stdout, stdin), Context: ctx, cancel: cancel, stop: func() { _ = cmd.Process.Kill() }, wait: cmd.Wait, stdin: stdin, stdout: stdout}, nil
+}
+
+// startEmbedded binds the same ACP peer to an in-process adapter. Closing the
+// transport releases blocked readers and writers before Serve waits for cleanup.
+func startEmbedded(ctx context.Context, cwd string, b *Definition) *Process {
+	ctx, cancel := context.WithCancel(ctx)
+	client, server := net.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := b.Run(ctx, cwd, server, server)
+		_ = server.Close()
+		done <- err
+	}()
+	stopOnCancel := context.AfterFunc(ctx, func() { _ = client.Close() })
+	return &Process{
+		Peer: acp.NewPeer(client, client), Context: ctx, cancel: cancel,
+		stdin: client, stdout: client,
+		wait: func() error { defer stopOnCancel(); return <-done },
+	}
+}

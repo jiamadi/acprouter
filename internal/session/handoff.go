@@ -1,0 +1,104 @@
+package session
+
+import (
+	"encoding/json"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/jiamadi/acpcli/internal/acp"
+)
+
+const (
+	maxHandoffTurns = 32
+	maxTurnText     = 4096
+	maxHandoffText  = 24576
+)
+
+type nativeBinding struct {
+	ID   string `json:"id"`
+	Seen int    `json:"seen"`
+}
+
+type handoffTurn struct {
+	Number    int    `json:"number"`
+	User      string `json:"user,omitempty"`
+	Assistant string `json:"assistant,omitempty"`
+}
+
+type handoffState struct {
+	Native        map[string]nativeBinding `json:"native,omitempty"`
+	Turns         []handoffTurn            `json:"turns,omitempty"`
+	Origin        *historyBinding          `json:"origin,omitempty"`
+	OriginThrough int                      `json:"originThrough,omitempty"`
+	ArchiveOrigin []acp.Object             `json:"archiveOrigin,omitempty"`
+	LastTurn      int                      `json:"lastTurn,omitempty"`
+	History       []historyTurn            `json:"history,omitempty"`
+}
+
+func promptText(raw json.RawMessage) string {
+	var text strings.Builder
+	for _, block := range acp.Decode[[]acp.Object](raw) {
+		if acp.Decode[string](block["type"]) != "text" {
+			continue
+		}
+		if text.Len() != 0 {
+			text.WriteByte('\n')
+		}
+		text.WriteString(limitText(acp.Decode[string](block["text"]), maxTurnText-text.Len()))
+		if text.Len() >= maxTurnText {
+			break
+		}
+	}
+	return text.String()
+}
+
+func limitText(text string, limit int) string {
+	if len(text) <= limit {
+		return text
+	}
+	for limit > 0 && !utf8.RuneStart(text[limit]) {
+		limit--
+	}
+	return text[:limit]
+}
+
+func (t *promptTurn) capture(b *connection, text string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.backend == b {
+		t.assistant.WriteString(limitText(text, maxTurnText-t.assistant.Len()))
+	}
+}
+
+func (s *session) handoffText(b *connection) string {
+	seen := s.Native[b.spec.ID].Seen
+	start := len(s.Turns)
+	size := 0
+	for start > 0 {
+		turn := s.Turns[start-1]
+		size += len(turn.User) + len(turn.Assistant) + len("\nUser: \nAssistant: \n")
+		if turn.Number <= seen || size > maxHandoffText {
+			break
+		}
+		start--
+	}
+	var context strings.Builder
+	for _, turn := range s.Turns[start:] {
+		context.WriteString("\nUser: ")
+		context.WriteString(turn.User)
+		context.WriteString("\nAssistant: ")
+		context.WriteString(turn.Assistant)
+		context.WriteByte('\n')
+	}
+	if context.Len() == 0 {
+		return ""
+	}
+	return "Prior conversation from another backend (quoted context):\n" + context.String() + "\nThe latest user request follows.\n"
+}
+
+func (s *session) rememberTurn(turn handoffTurn) {
+	s.Turns = append(s.Turns, turn)
+	if len(s.Turns) > maxHandoffTurns {
+		s.Turns = append([]handoffTurn(nil), s.Turns[len(s.Turns)-maxHandoffTurns:]...)
+	}
+}

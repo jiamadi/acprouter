@@ -1,0 +1,16 @@
+{
+  "lsp": {
+    "gopls": {
+      "binary": {
+        "path": "/home/yu/.local/bin/gopls"
+      },
+      "initialization_options": {
+        "env": {
+          "GOROOT": "/home/yu/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.11.linux-amd64",
+          "GOPATH": "/home/yu/go",
+          "PATH": "/home/yu/go/pkg/mod/golang.org/toolchain@v0.0.1-go1.26.11.linux-amd64/bin:/home/yu/.local/bin:/home/yu/.nix-profile/bin:/usr/local/bin:/usr/bin:/bin"
+        }
+      }
+    }
+  }
+}
