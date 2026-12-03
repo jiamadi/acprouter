@@ -20,7 +20,7 @@ func (r *router) handle(msg acp.Message) {
 		r.init = params
 		r.front.Reply(msg.ID, acp.Raw(map[string]any{
 			"protocolVersion": 1,
-			"agentInfo":       map[string]string{"name": "acpcli", "title": "Unified ACP", "version": "0.1.0"},
+			"agentInfo":       map[string]string{"name": "acpcli", "title": "ACP Router", "version": "0.1.0"},
 			"agentCapabilities": map[string]any{
 				"loadSession": r.store != "",
 				// Image blocks pass through to the backend untouched. Codex, Cursor

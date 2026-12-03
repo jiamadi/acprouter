@@ -27,7 +27,7 @@ func main() {
 func newCommand() *cli.Command {
 	return &cli.Command{
 		Name:  "acpcli",
-		Usage: "Run the ACP proxy over stdio or inspect local sessions",
+		Usage: "ACP Router for agent backends and local sessions",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "socket", Sources: cli.EnvVars("ACPCLI_SOCKET"), Usage: "Local daemon socket path"},
 			&cli.BoolFlag{Name: "keep-backends-warm", Usage: "Keep previously selected backends alive until the session closes"},

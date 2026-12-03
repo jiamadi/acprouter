@@ -1,6 +1,6 @@
-# acpcli
+# ACP Router
 
-acpcli 是一个用 Go 编写的 Agent Client Protocol（ACP）代理。在 Zed 注册一个 External Agent，就能在 Agent Panel 中使用 Claude Code、Codex、Cursor 和 Antigravity，沿用各后端的登录、模型和权限设置。
+ACP Router 是一个用 Go 编写的 Agent Client Protocol（ACP）代理，命令名为 `acpcli`。在 Zed 注册一个 External Agent，就能在 Agent Panel 中使用 Claude Code、Codex、Cursor 和 Antigravity，沿用各后端的登录、模型和权限设置。
 
 - **按线程选择后端。** 在发送首条消息前选择后端，再使用它提供的模型、推理强度和模式。
 - **用同一个会话 ID 续聊。** 代理保存统一会话与原生会话的对应关系。重启后可由原后端回放历史。
