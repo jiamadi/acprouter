@@ -8,7 +8,7 @@ approval="${ACPCLI_APPROVAL:-full}"
 history="${ACPCLI_HISTORY:-reference}"
 
 # 预热后端：留空关闭，或填逗号分隔的列表，例如 codex,cursor。
-prewarm="${ACPCLI_PREWARM:-codex,cursor,antigravity}"
+prewarm="${ACPCLI_PREWARM-codex,cursor,antigravity,workbuddy}"
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 

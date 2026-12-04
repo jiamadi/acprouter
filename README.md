@@ -177,7 +177,7 @@ daemon 在客户端连接存续期间保留已用的后端会话，切回时复�
 | `--hide-tools` | 空 | 按类别隐藏工具卡，也可用 `ACPCLI_HIDE_TOOLS` |
 | `--state-dir` | 系统用户配置目录下的 `acpcli/sessions` | 会话注册表目录，也可用 `ACPCLI_STATE_DIR` |
 | `--socket` | 注册表目录同级的 `daemon.sock` | daemon 和 `connect` 要使用同一路径，也可用 `ACPCLI_SOCKET` |
-| `daemon --prewarm` | `codex,cursor,antigravity` | 启动时探测的后端列表，传 `""` 跳过 |
+| `daemon --prewarm` | `codex,cursor,antigravity,workbuddy` | 启动时探测的后端列表，传 `""` 跳过 |
 | `daemon --review` | 关闭 | 启用 Linux FUSE Review |
 
 ### Socket 与 Zed SSH 工作区

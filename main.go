@@ -38,7 +38,7 @@ func newCommand() *cli.Command {
 		Commands: []*cli.Command{
 			{Name: "daemon", Usage: "Run a shared ACP service on a local Unix socket", Action: serveDaemon,
 				Flags: []cli.Flag{
-					&cli.StringFlag{Name: "prewarm", Value: "codex,cursor,antigravity", Usage: "Comma-separated backends to initialize and open an empty session on"},
+					&cli.StringFlag{Name: "prewarm", Value: "codex,cursor,antigravity,workbuddy", Usage: "Comma-separated backends to initialize and open an empty session on"},
 					&cli.BoolFlag{Name: "review", Usage: "Use Linux FUSE workspaces and send text changes back to the ACP client"},
 				}},
 			{Name: "connect", Usage: "Bridge stdin/stdout to the shared ACP service", Action: connectDaemon,
