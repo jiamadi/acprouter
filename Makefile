@@ -5,7 +5,7 @@ BINARY := bin/acp-router
 
 build:
 	mkdir -p bin
-	$(GO) build -o $(BINARY) .
+	$(GO) build -o $(BINARY) ./cmd/acp-router
 
 test:
 	$(GO) test -race ./...

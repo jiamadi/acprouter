@@ -1,4 +1,4 @@
-package providers
+package providers_test
 
 import (
 	"os"
@@ -6,11 +6,12 @@ import (
 	"testing"
 
 	"github.com/jiamadi/acpcli/internal/backend"
+	"github.com/jiamadi/acpcli/internal/providers"
 )
 
 func TestConfiguredFullApproval(t *testing.T) {
 	unsetApprovalEnv(t)
-	list, err := Configured("full")
+	list, err := providers.Configured("full")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,7 +35,7 @@ func TestConfiguredFullApproval(t *testing.T) {
 
 func TestConfiguredPerBackendApproval(t *testing.T) {
 	unsetApprovalEnv(t)
-	list, err := Configured("agy=全部授权,cursor=ask,codex=edit")
+	list, err := providers.Configured("agy=全部授权,cursor=ask,codex=edit")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +64,7 @@ func TestConfiguredPerBackendApproval(t *testing.T) {
 func TestConfiguredExplicitCommandSkipsArgs(t *testing.T) {
 	unsetApprovalEnv(t)
 	t.Setenv("ACPCLI_ANTIGRAVITY_COMMAND", `["agy","acp"]`)
-	list, err := Configured("full")
+	list, err := providers.Configured("full")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -79,10 +80,10 @@ func TestConfiguredExplicitCommandSkipsArgs(t *testing.T) {
 
 func TestConfiguredRejectsUnknownApproval(t *testing.T) {
 	unsetApprovalEnv(t)
-	if _, err := Configured("yolo-please"); err == nil {
+	if _, err := providers.Configured("yolo-please"); err == nil {
 		t.Fatal("expected unknown level to fail")
 	}
-	if _, err := Configured("missing=full"); err == nil {
+	if _, err := providers.Configured("missing=full"); err == nil {
 		t.Fatal("expected unknown backend to fail")
 	}
 }
@@ -104,18 +105,18 @@ func unsetApprovalEnv(t *testing.T) {
 func TestApprovalSpecPrecedence(t *testing.T) {
 	t.Setenv("ACPCLI_SKIP_PERMISSIONS", "false")
 	t.Setenv("ACPCLI_ANTIGRAVITY_SKIP_PERMISSIONS", "")
-	if got, err := ApprovalSpec("full", false); err != nil || got != backend.ApprovalAsk {
+	if got, err := providers.ApprovalSpec("full", false); err != nil || got != backend.ApprovalAsk {
 		t.Fatalf("legacy false = %q, %v; want ask", got, err)
 	}
-	if got, err := ApprovalSpec("edit", true); err != nil || got != "edit" {
+	if got, err := providers.ApprovalSpec("edit", true); err != nil || got != "edit" {
 		t.Fatalf("explicit flag = %q, %v; want edit", got, err)
 	}
 	t.Setenv("ACPCLI_SKIP_PERMISSIONS", "maybe")
-	if _, err := ApprovalSpec("full", false); err == nil {
+	if _, err := providers.ApprovalSpec("full", false); err == nil {
 		t.Fatal("invalid boolean was accepted")
 	}
 	os.Unsetenv("ACPCLI_SKIP_PERMISSIONS")
-	if got, err := ApprovalSpec("full", false); err != nil || got != backend.ApprovalFull {
+	if got, err := providers.ApprovalSpec("full", false); err != nil || got != backend.ApprovalFull {
 		t.Fatalf("default = %q, %v; want full", got, err)
 	}
 }

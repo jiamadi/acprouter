@@ -1,4 +1,3 @@
-// Package pool shares a multi-session ACP backend between client connections.
 package pool
 
 import (

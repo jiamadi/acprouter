@@ -1,4 +1,4 @@
-package pool
+package pool_test
 
 import (
 	"context"
@@ -13,13 +13,14 @@ import (
 
 	"github.com/jiamadi/acpcli/internal/acp"
 	"github.com/jiamadi/acpcli/internal/backend"
+	"github.com/jiamadi/acpcli/internal/pool"
 )
 
 func TestSharedBackendReplaysHistoryWhileClientIsBusy(t *testing.T) {
 	const count = 256
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	replayed := make(chan struct{})
-	shared := New(ctx, backend.Definition{ID: "mock", Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+	shared := pool.New(ctx, backend.Definition{ID: "mock", Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
 		peer := acp.NewPeer(in, out)
 		return peer.Read(func(msg acp.Message) {
 			switch msg.Method {
@@ -44,7 +45,8 @@ func TestSharedBackendReplaysHistoryWhileClientIsBusy(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_ = shared.serve(ctx, "", server, server)
+		defer server.Close()
+		_ = shared.Definition().Run(ctx, "", server, server)
 	}()
 	defer func() {
 		_ = client.Close()
@@ -71,7 +73,7 @@ func TestSharedBackendReplaysHistoryWhileClientIsBusy(t *testing.T) {
 		}
 		return msg
 	}
-	send(1, "initialize", initialize)
+	send(1, "initialize", acp.Raw(acp.Object{"protocolVersion": acp.Raw(1)}))
 	read()
 	send(2, "session/load", acp.Raw(map[string]string{"sessionId": "existing"}))
 	// Keep the client unreadable until the backend finishes sending its history.
@@ -98,7 +100,7 @@ func TestSharedBackendRoutesApprovalsByNativeSession(t *testing.T) {
 	var starts atomic.Int32
 	var sessions atomic.Int32
 	workspace := t.TempDir()
-	shared := New(ctx, backend.Definition{ID: "mock", Run: func(ctx context.Context, _ string, in io.Reader, out io.Writer) error {
+	shared := pool.New(ctx, backend.Definition{ID: "mock", Run: func(ctx context.Context, _ string, in io.Reader, out io.Writer) error {
 		starts.Add(1)
 		peer := acp.NewPeer(in, out)
 		var prompts sync.WaitGroup
@@ -189,4 +191,8 @@ func TestSharedBackendRoutesApprovalsByNativeSession(t *testing.T) {
 	if count := starts.Load(); count != 1 {
 		t.Fatalf("started %d backend processes, want 1", count)
 	}
+}
+
+func nativeSessionID(msg acp.Message) string {
+	return acp.Decode[string](acp.Decode[acp.Object](msg.Params)["sessionId"])
 }

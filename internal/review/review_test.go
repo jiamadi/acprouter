@@ -1,0 +1,731 @@
+package review_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/jiamadi/acpcli/internal/acp"
+	"github.com/jiamadi/acpcli/internal/review"
+)
+
+func TestFinishSyncsGitWithoutSendingToReviewWriter(t *testing.T) {
+	real := t.TempDir()
+
+	for _, dir := range []string{
+		filepath.Join(real, ".git", "refs", "heads"),
+	} {
+		if err := os.MkdirAll(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(real, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, ".git", "refs", "heads", "main"), []byte("1111\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, "main.go"), []byte("package main\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := openWorkspace(t, real)
+	overlay := w.Mount
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.WriteFile(filepath.Join(overlay, "main.go"), []byte("package main\n// edited\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	objBytes := []byte{0x78, 0x01, 0x00, 0x05, 0xff}
+	objRel := filepath.Join(".git", "objects", "ab", "cdef")
+	if err := os.MkdirAll(filepath.Join(overlay, ".git", "objects", "ab"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overlay, objRel), objBytes, 0444); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overlay, ".git", "index"), []byte("DIRC\x00\x00\x00\x02"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overlay, ".git", "refs", "heads", "main"), []byte("2222\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	var writes []string
+	err = w.Finish(turn, true, func(path, content string) error {
+		writes = append(writes, path)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 1 || writes[0] != filepath.Join(real, "main.go") {
+		t.Fatalf("review writes = %v, want only main.go", writes)
+	}
+
+	gotObj, err := os.ReadFile(filepath.Join(real, objRel))
+	if err != nil || !bytes.Equal(gotObj, objBytes) {
+		t.Fatalf("object = %x, err=%v", gotObj, err)
+	}
+	info, err := os.Stat(filepath.Join(real, objRel))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0444 {
+		t.Fatalf("object mode = %v, want 0444", info.Mode().Perm())
+	}
+	gotHead, err := os.ReadFile(filepath.Join(real, ".git", "refs", "heads", "main"))
+	if err != nil || string(gotHead) != "2222\n" {
+		t.Fatalf("refs/heads/main = %q, err=%v", gotHead, err)
+	}
+}
+
+func TestFinishAppliesGitRefDeletions(t *testing.T) {
+	real := t.TempDir()
+
+	for _, rel := range []string{
+		filepath.Join(".git", "refs", "heads", "old"),
+		filepath.Join(".git", "refs", "tags", "v1"),
+		filepath.Join(".git", "refs", "tags", "v2"),
+	} {
+		p := filepath.Join(real, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte("abc\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	w := openWorkspace(t, real)
+	overlay := w.Mount
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Remove(filepath.Join(overlay, ".git", "refs", "heads", "old")); err != nil {
+		t.Fatal(err)
+	}
+	tags := filepath.Join(overlay, ".git", "refs", "tags")
+	if err := os.Remove(filepath.Join(tags, "v1")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tags, "v2"), []byte("def\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := w.Finish(turn, true, func(path, content string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := os.Stat(filepath.Join(real, ".git", "refs", "heads", "old")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected old branch deleted, stat err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(real, ".git", "refs", "tags", "v1")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("expected v1 tag deleted, stat err=%v", err)
+	}
+	gotV2, err := os.ReadFile(filepath.Join(real, ".git", "refs", "tags", "v2"))
+	if err != nil || string(gotV2) != "def\n" {
+		t.Fatalf("v2 = %q, err=%v", gotV2, err)
+	}
+}
+
+func TestFinishDetectsExternalGitConflictAndCancelledTurn(t *testing.T) {
+	real := t.TempDir()
+
+	refReal := filepath.Join(real, ".git", "refs", "heads", "main")
+	if err := os.MkdirAll(filepath.Dir(refReal), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(refReal, []byte("1111\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := openWorkspace(t, real)
+	overlay := w.Mount
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	refOverlay := filepath.Join(overlay, ".git", "refs", "heads", "main")
+	if err := os.MkdirAll(filepath.Dir(refOverlay), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(refOverlay, []byte("2222\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Cancelled turn must not touch real/.git.
+	if err := w.Finish(turn, false, func(path, content string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(refReal); string(got) != "1111\n" {
+		t.Fatalf("cancelled turn modified real ref: %q", got)
+	}
+
+	// External update to real/.git during turn must trigger conflict error.
+	if err := os.WriteFile(refReal, []byte("3333\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Finish(turn, true, func(path, content string) error { return nil }); err == nil {
+		t.Fatal("expected conflict error when real/.git changed during turn")
+	}
+	if got, _ := os.ReadFile(refReal); string(got) != "3333\n" {
+		t.Fatalf("conflict overwrote real ref: %q", got)
+	}
+}
+
+func TestOpenGitAddCommitAndRefreshInOverlay(t *testing.T) {
+	if err := review.Check(); err != nil {
+		t.Skipf("fuse-overlayfs unavailable: %v", err)
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary unavailable")
+	}
+
+	realDir := t.TempDir()
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v in %s failed: %v\n%s", args, dir, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	runGit(realDir, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(realDir, "README.md"), []byte("init\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(realDir, "add", "README.md")
+	runGit(realDir, "commit", "-m", "initial")
+
+	w, err := review.Open(context.Background(), realDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	applyWrite := func(path, content string) error {
+		if strings.Contains(path, string(filepath.Separator)+".git") {
+			t.Fatalf("unexpected .git path sent to review writer: %s", path)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(path, []byte(content), 0644)
+	}
+
+	// Turn 1: edit code + git add + git commit in mount.
+	turn1, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Mount, "feature.txt"), []byte("hello\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(w.Mount, "add", "feature.txt")
+	runGit(w.Mount, "commit", "-m", "add feature")
+	if err := w.Finish(turn1, true, applyWrite); err != nil {
+		t.Fatal(err)
+	}
+
+	if msg := runGit(realDir, "log", "-1", "--pretty=%s"); msg != "add feature" {
+		t.Fatalf("real repo HEAD = %q, want add feature", msg)
+	}
+	if status := runGit(realDir, "status", "--short"); status != "" {
+		t.Fatalf("real repo status = %q, want clean", status)
+	}
+
+	// Turn 2: cancelled branch creation must not leak to realDir and should roll back on next Begin.
+	turn2, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runGit(w.Mount, "branch", "temp-branch")
+	if err := w.Finish(turn2, false, applyWrite); err != nil {
+		t.Fatal(err)
+	}
+	if branches := runGit(realDir, "branch", "--list", "temp-branch"); branches != "" {
+		t.Fatalf("cancelled branch leaked to realDir: %q", branches)
+	}
+
+	// External commit in realDir between turns must be visible in w.Mount on Turn 3.
+	runGit(realDir, "commit", "--allow-empty", "-m", "external")
+	turn3, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branches := runGit(w.Mount, "branch", "--list", "temp-branch"); branches != "" {
+		t.Fatalf("cancelled branch not rolled back in mount: %q", branches)
+	}
+	if msg, err := exec.Command("git", "-C", w.Mount, "log", "-1", "--pretty=%s").CombinedOutput(); err != nil || strings.TrimSpace(string(msg)) != "external" {
+		t.Fatalf("mount HEAD after Begin = %q, error = %v", strings.TrimSpace(string(msg)), err)
+	}
+
+	runGit(w.Mount, "branch", "kept")
+	runGit(w.Mount, "branch", "-D", "kept")
+	if err := w.Finish(turn3, true, applyWrite); err != nil {
+		t.Fatal(err)
+	}
+	if branches := runGit(realDir, "branch", "--list", "kept"); branches != "" {
+		t.Fatalf("deleted branch still exists in realDir: %q", branches)
+	}
+}
+
+func TestToClientMapsPaths(t *testing.T) {
+	mount := "/tmp/acprouter-1/view/acp-router"
+	real := "/home/yu/go/src/github.com/jiamadi/acp-router"
+
+	cases := []struct {
+		name  string
+		input acp.Object
+		want  acp.Object
+	}{
+		{
+			name:  "exact cwd and path",
+			input: acp.Object{"cwd": acp.Raw(mount + "/sub"), "path": acp.Raw(mount)},
+			want:  acp.Object{"cwd": acp.Raw(real + "/sub"), "path": acp.Raw(real)},
+		},
+		{
+			name:  "file uri and localhost uri",
+			input: acp.Object{"uri": acp.Raw("file://" + mount + "/a.go")},
+			want:  acp.Object{"uri": acp.Raw("file://" + real + "/a.go")},
+		},
+		{
+			name:  "localhost uri",
+			input: acp.Object{"uri": acp.Raw("file://localhost" + mount + "/a.go")},
+			want:  acp.Object{"uri": acp.Raw("file://localhost" + real + "/a.go")},
+		},
+		{
+			name:  "uri as plain path",
+			input: acp.Object{"uri": acp.Raw(mount + "/a.go")},
+			want:  acp.Object{"uri": acp.Raw(real + "/a.go")},
+		},
+		{
+			name:  "embedded text and backtick text",
+			input: acp.Object{"text": acp.Raw("See " + mount + "/main.go and `" + mount + "/x.go`;done")},
+			want:  acp.Object{"text": acp.Raw("See " + real + "/main.go and `" + real + "/x.go`;done")},
+		},
+		{
+			name:  "non text title and content string",
+			input: acp.Object{"title": acp.Raw("Editing " + mount + "/a.go"), "content": acp.Raw("Do " + mount + "/a")},
+			want:  acp.Object{"title": acp.Raw("Editing " + real + "/a.go"), "content": acp.Raw("Do " + real + "/a")},
+		},
+		{
+			name:  "nested arrays and mcpServers args leak",
+			input: acp.Object{"mcpServers": acp.Raw([]map[string]any{{"args": []string{"--cwd", mount + "/x"}}})},
+			want:  acp.Object{"mcpServers": acp.Raw([]map[string]any{{"args": []string{"--cwd", real + "/x"}}})},
+		},
+		{
+			name:  "toolCall locations",
+			input: acp.Object{"toolCall": acp.Raw(map[string]any{"locations": []map[string]any{{"path": mount + "/a.go"}}})},
+			want:  acp.Object{"toolCall": acp.Raw(map[string]any{"locations": []map[string]any{{"path": real + "/a.go"}}})},
+		},
+		{
+			name:  "sibling prefix not mapped",
+			input: acp.Object{"text": acp.Raw("path " + mount + "-evil/file")},
+			want:  acp.Object{"text": acp.Raw("path " + mount + "-evil/file")},
+		},
+		{
+			name:  "unrelated untouched",
+			input: acp.Object{"text": acp.Raw("hello"), "n": acp.Raw(3)},
+			want:  acp.Object{"text": acp.Raw("hello"), "n": acp.Raw(3)},
+		},
+		{
+			name:  "embedded file uri in text",
+			input: acp.Object{"text": acp.Raw("see file://" + mount + "/a.go here")},
+			want:  acp.Object{"text": acp.Raw("see file://" + real + "/a.go here")},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := (&review.Workspace{Mount: mount, Real: real}).ToClient(tc.input)
+			for k, wantRaw := range tc.want {
+				if string(got[k]) != string(wantRaw) {
+					t.Errorf("%s: got %s, want %s", k, got[k], wantRaw)
+				}
+			}
+		})
+	}
+}
+
+func TestToClientAlsoMapsSource(t *testing.T) {
+	alias := filepath.Join(t.TempDir(), "alias")
+	source := t.TempDir()
+	if err := os.Symlink(source, alias); err != nil {
+		t.Fatal(err)
+	}
+	w := openWorkspace(t, alias)
+	params := acp.Object{"cwd": acp.Raw(source + "/x")}
+	got := w.ToClient(params)
+	if acp.Decode[string](got["cwd"]) != alias+"/x" {
+		t.Fatalf("got %s, want path under %s", got["cwd"], alias)
+	}
+}
+
+func TestRewriteTextAcrossAllSplits(t *testing.T) {
+	w := &review.Workspace{
+		Real:  "/home/yu/proj/acprouter",
+		Mount: "/tmp/acprouter-3626616242/view/acprouter",
+	}
+	input := "See [a](file://" + w.Mount + "/main.go#L1-L2), " +
+		"`" + w.Mount + "/x.go`, " +
+		"file://localhost" + w.Mount + "/y.go, " +
+		"sibling " + w.Mount + "-evil/z.go, " +
+		"nested /other" + w.Mount + "/k.go, " +
+		"and bare " + w.Mount
+	want := "See [a](file://" + w.Real + "/main.go#L1-L2), " +
+		"`" + w.Real + "/x.go`, " +
+		"file://localhost" + w.Real + "/y.go, " +
+		"sibling " + w.Mount + "-evil/z.go, " +
+		"nested /other" + w.Mount + "/k.go, " +
+		"and bare " + w.Real
+
+	for split := range len(input) + 1 {
+		v1, tail := w.RewriteText("", input[:split], false)
+		prev := review.NextLookbehind("", v1)
+		v2, rem := w.RewriteText(prev, tail+input[split:], true)
+		if rem != "" {
+			t.Fatalf("split %d: unexpected remaining tail %q", split, rem)
+		}
+		if v1+v2 != want {
+			t.Fatalf("split %d:\n got: %q\nwant: %q", split, v1+v2, want)
+		}
+	}
+
+	// Verify small 3-byte chunks also preserve exact output.
+	var out, prev, tail string
+	for i := 0; i < len(input); i += 3 {
+		end := min(i+3, len(input))
+		v, nextTail := w.RewriteText(prev, tail+input[i:end], false)
+		out += v
+		prev = review.NextLookbehind(prev, v)
+		tail = nextTail
+	}
+	v, rem := w.RewriteText(prev, tail, true)
+	if rem != "" {
+		t.Fatalf("final tail = %q", rem)
+	}
+	if out+v != want {
+		t.Fatalf("3-byte chunks:\n got: %q\nwant: %q", out+v, want)
+	}
+}
+
+func TestFinishExportsMoveAndEditsAsOnePatch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required to verify the exported patch")
+	}
+	real, patches := t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", patches)
+	write := func(root, name, content string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(real, "daemon.go", "package main\n")
+	write(real, "README.md", "before")
+	write(real, "empty", "")
+	w := openWorkspace(t, real)
+	overlay := w.Mount
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "cmd/路由 daemon/daemon.go"
+	if err := os.MkdirAll(filepath.Join(overlay, filepath.Dir(target)), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(overlay, "daemon.go"), filepath.Join(overlay, target)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(overlay, "empty")); err != nil {
+		t.Fatal(err)
+	}
+	write(overlay, "README.md", "after")
+	write(overlay, "new empty", "")
+	callback := func(path, content string) error {
+		t.Fatalf("unexpected writeback for %s", path)
+		return nil
+	}
+	if err := w.Finish(turn, false, callback); err != nil {
+		t.Fatal(err)
+	}
+	pattern := filepath.Join(patches, "*.patch")
+	if entries, err := filepath.Glob(pattern); err != nil || len(entries) != 0 {
+		t.Fatalf("cancelled turn exported a patch: %v, %v", entries, err)
+	}
+	err = w.Finish(turn, true, callback)
+	paths, globErr := filepath.Glob(pattern)
+	if globErr != nil || err == nil || len(paths) != 1 || !strings.Contains(err.Error(), paths[0]) {
+		t.Fatalf("expected patch path in writeback result, got %v (files %v, glob error %v)", err, paths, globErr)
+	}
+	if _, err := os.Stat(filepath.Join(real, "daemon.go")); err != nil {
+		t.Fatalf("source changed before review: %v", err)
+	}
+	apply := func(args ...string) ([]byte, error) {
+		cmd := exec.Command("git", append([]string{"apply"}, append(args, paths[0])...)...)
+		cmd.Dir = real
+		return cmd.CombinedOutput()
+	}
+	write(real, "README.md", "concurrent change")
+	if out, err := apply("--check"); err == nil {
+		t.Fatalf("patch accepted a changed preimage: %s", out)
+	}
+	write(real, "README.md", "before")
+	if out, err := apply(); err != nil {
+		t.Fatalf("git apply: %v\n%s", err, out)
+	}
+	for path, want := range map[string]string{target: "package main\n", "README.md": "after", "new empty": ""} {
+		if data, err := os.ReadFile(filepath.Join(real, path)); err != nil || string(data) != want {
+			t.Fatalf("%s: got %q, %v; want %q", path, data, err, want)
+		}
+	}
+	for _, path := range []string{"daemon.go", "empty"} {
+		if _, err := os.Stat(filepath.Join(real, path)); !os.IsNotExist(err) {
+			t.Fatalf("%s should have been removed: %v", path, err)
+		}
+	}
+}
+
+func TestFinishSkipsBinaryWithDifferentPermissions(t *testing.T) {
+	real := t.TempDir()
+	if err := os.Mkdir(filepath.Join(real, "bin"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(real, "bin", "acprouter")
+	if err := os.WriteFile(binary, []byte("\x7fELF\x00old"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	w := openWorkspace(t, real)
+	overlay := w.Mount
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	built := filepath.Join(overlay, "bin", "acprouter")
+	if err := os.WriteFile(built, []byte("\x7fELF\x00new"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(built, 0775); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(overlay, "main.go"), []byte("package main\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var writes []string
+	err = w.Finish(turn, true, func(path, content string) error {
+		writes = append(writes, path)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(writes) != 1 || writes[0] != filepath.Join(real, "main.go") {
+		t.Fatalf("writeback paths = %v, want only main.go", writes)
+	}
+}
+
+func TestFinishHandlesConcurrentTextWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, saved string
+	}{
+		{name: "same content", saved: "agent edit\n"},
+		{name: "different content", saved: "editor edit\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			real, patches := t.TempDir(), t.TempDir()
+			t.Setenv("TMPDIR", patches)
+			write := func(path, text string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(text), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(real, "main.go")
+			write(path, "before\n")
+			w := openWorkspace(t, real)
+			overlay := w.Mount
+			turn, err := w.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(filepath.Join(overlay, "main.go"), "agent edit\n")
+			replacement := filepath.Join(real, "replacement")
+			write(replacement, tc.saved)
+			if err := os.Rename(replacement, path); err != nil {
+				t.Fatal(err)
+			}
+			err = w.Finish(turn, true, func(path, content string) error {
+				t.Fatalf("unexpected writeback for %s", path)
+				return nil
+			})
+			if tc.saved == "agent edit\n" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			files, globErr := filepath.Glob(filepath.Join(patches, "*.patch"))
+			if globErr != nil || err == nil || len(files) != 1 || !strings.Contains(err.Error(), files[0]) {
+				t.Fatalf("expected a conflict patch, got %v, %v, %v", err, files, globErr)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != tc.saved {
+				t.Fatalf("concurrent edit changed: %q, %v", data, err)
+			}
+			if data, err := os.ReadFile(files[0]); err != nil ||
+				!strings.Contains(string(data), "-editor edit\n+agent edit\n") {
+				t.Fatalf("patch must show both versions: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestOpenKeyedDeterministicAndFallback(t *testing.T) {
+	if err := review.Check(); err != nil {
+		t.Skipf("fuse-overlayfs unavailable: %v", err)
+	}
+
+	realDir := t.TempDir()
+	ctx := context.Background()
+	key := t.Name() + "-sess\x00antigravity"
+
+	w1, err := review.OpenKeyed(ctx, realDir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mount1 := w1.Mount
+
+	// Distinct keys must not collide.
+	wOther, err := review.OpenKeyed(ctx, realDir, t.Name()+"-sess\x00codex")
+	if err != nil {
+		_ = w1.Close()
+		t.Fatal(err)
+	}
+	if wOther.Mount == mount1 {
+		_ = wOther.Close()
+		_ = w1.Close()
+		t.Fatalf("distinct keys reused same mount: %s", mount1)
+	}
+	if err := wOther.Close(); err != nil {
+		_ = w1.Close()
+		t.Fatal(err)
+	}
+
+	// Opening the same key while w1 still holds the lock falls back cleanly.
+	wFallback, err := review.OpenKeyed(ctx, realDir, key)
+	if err != nil {
+		_ = w1.Close()
+		t.Fatal(err)
+	}
+	if wFallback.Mount == mount1 {
+		_ = wFallback.Close()
+		_ = w1.Close()
+		t.Fatalf("concurrent open reused locked mount: %s", mount1)
+	}
+	if err := wFallback.Close(); err != nil {
+		_ = w1.Close()
+		t.Fatal(err)
+	}
+
+	if err := w1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopening after close must reuse the exact same mount path.
+	wReopened, err := review.OpenKeyed(ctx, realDir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := wReopened.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if wReopened.Mount != mount1 {
+		t.Fatalf("reopened mount = %q, want %q", wReopened.Mount, mount1)
+	}
+}
+
+func TestOpenKeyedCleansStaleDirectory(t *testing.T) {
+	if err := review.Check(); err != nil {
+		t.Skipf("fuse-overlayfs unavailable: %v", err)
+	}
+
+	realDir := t.TempDir()
+	key := t.Name() + "-stale\x00codex"
+	sum := sha256.Sum256([]byte(key))
+	id := hex.EncodeToString(sum[:8])
+	staleDir := filepath.Join(os.TempDir(), fmt.Sprintf("acprouter-%d", os.Getuid()), id)
+	staleFile := filepath.Join(staleDir, "upper", "leftover.txt")
+	if err := os.MkdirAll(filepath.Dir(staleFile), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(staleFile, []byte("stale"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err := review.OpenKeyed(context.Background(), realDir, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := w.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}()
+
+	if _, err := os.Stat(filepath.Join(w.Mount, "leftover.txt")); err == nil {
+		t.Fatalf("stale upper file leaked into new mount %s", w.Mount)
+	}
+}
+
+func openWorkspace(t *testing.T, cwd string) *review.Workspace {
+	t.Helper()
+	if err := review.Check(); err != nil {
+		t.Skipf("review workspace unavailable: %v", err)
+	}
+	w, err := review.Open(context.Background(), cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := w.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	return w
+}

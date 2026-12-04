@@ -267,7 +267,7 @@ make build
 
 | 目录 | 职责 |
 | --- | --- |
-| [`main.go`](main.go) | CLI 参数、daemon 启动入口和本地会话列表 |
+| [`cmd/acp-router/`](cmd/acp-router/) | CLI 参数、daemon 启动入口和本地会话列表 |
 | [`internal/acp`](internal/acp) | JSON-RPC 消息、连接及在途请求 |
 | [`internal/backend`](internal/backend) | 后端子进程、ACP 握手及原生会话创建和恢复 |
 | [`internal/providers`](internal/providers) | 各 CLI 独立的启动定义、适配器注册及命令覆盖 |

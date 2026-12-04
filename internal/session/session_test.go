@@ -1,0 +1,1054 @@
+package session_test
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jiamadi/acpcli/internal/acp"
+	"github.com/jiamadi/acpcli/internal/backend"
+	"github.com/jiamadi/acpcli/internal/pool"
+	"github.com/jiamadi/acpcli/internal/session"
+)
+
+func TestFullApprovalAnswersPermission(t *testing.T) {
+	if os.Getenv("ACPCLI_TEST_HELPER") == "approval" {
+		mockApprovalBackend()
+		os.Exit(0)
+	}
+	t.Setenv("ACPCLI_TEST_HELPER", "approval")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	routerIn, clientOut := io.Pipe()
+	clientIn, routerOut := io.Pipe()
+	client := acp.NewPeer(clientIn, clientOut)
+	list := []backend.Definition{{
+		ID: "antigravity", Name: "Antigravity", Approval: backend.Approval{Level: backend.ApprovalFull, Auto: true},
+		Command: []string{executable, "-test.run=^TestFullApprovalAnswersPermission$", "--"},
+	}}
+
+	done := make(chan struct{})
+	go func() {
+		_ = session.Serve(ctx, routerIn, routerOut, list, list[0].ID, session.Store(t.TempDir()), session.Options{HideTools: []string{"read"}})
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		_ = clientOut.Close()
+		_ = clientIn.Close()
+		<-done
+	}()
+	events := make(chan acp.Message, 32)
+	go func() { _ = client.Read(func(msg acp.Message) { events <- msg }) }()
+	call := func(method string, params any) acp.Object {
+		t.Helper()
+		reply, rpcErr := client.Call(ctx, method, acp.Raw(params))
+		if rpcErr != nil {
+			t.Fatalf("%s: %+v", method, rpcErr)
+		}
+		return acp.Decode[acp.Object](reply)
+	}
+	call("initialize", map[string]int{"protocolVersion": 1})
+	res := call("session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
+	id := acp.Decode[string](res["sessionId"])
+	wait, rpcErr := client.Start("session/prompt", acp.Raw(map[string]any{
+		"sessionId": id,
+		"prompt":    []map[string]string{{"type": "text", "text": "run"}},
+	}))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	finished := make(chan acp.Object, 1)
+	go func() {
+		reply, err := wait(ctx)
+		if err != nil {
+			finished <- acp.Object{"error": acp.Raw(err.Message)}
+			return
+		}
+		finished <- acp.Decode[acp.Object](reply)
+	}()
+	var visible []string
+	checkEvent := func(msg acp.Message) {
+		t.Helper()
+		if msg.Method == "session/request_permission" {
+			t.Fatal("client received a permission prompt at full approval")
+		}
+		update := acp.Decode[acp.Object](acp.Decode[acp.Object](msg.Params)["update"])
+		if id := acp.Decode[string](update["toolCallId"]); id != "" {
+			visible = append(visible, id)
+		}
+	}
+	for {
+		select {
+		case msg := <-events:
+			checkEvent(msg)
+		case reply := <-finished:
+			if acp.Decode[string](reply["stopReason"]) != "end_turn" {
+				t.Fatalf("prompt = %s", reply)
+			}
+			// The peer has already dispatched notifications preceding the reply.
+			for len(events) > 0 {
+				checkEvent(<-events)
+			}
+			if len(visible) != 2 || visible[0] != "t2" || visible[1] != "t2" {
+				t.Fatalf("client received tool IDs %v, want [t2 t2]", visible)
+			}
+			return
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for the auto-approved prompt")
+		}
+	}
+}
+
+func mockApprovalBackend() {
+	p := acp.NewPeer(os.Stdin, os.Stdout)
+	nativeID := "agy-native"
+	var promptID []byte
+	model := acp.Object{"id": acp.Raw("model"), "category": acp.Raw("model"), "name": acp.Raw("model"),
+		"type": acp.Raw("select"), "currentValue": acp.Raw("agy-model"),
+		"options": acp.Raw([]map[string]string{{"name": "agy-model", "value": "agy-model"}})}
+	_ = p.Read(func(msg acp.Message) {
+		switch msg.Method {
+		case "initialize":
+			p.Reply(msg.ID, acp.Raw(map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]bool{"loadSession": true}}), nil)
+		case "session/new", "session/load":
+			p.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw(nativeID), "configOptions": acp.Raw([]acp.Object{model})}), nil)
+		case "session/prompt":
+			for _, update := range []acp.Object{
+				toolUpdate("read", "t1", "pending"),
+				toolUpdate("execute", "t2", "pending"),
+				toolUpdate("", "t2", "completed"),
+			} {
+				_ = p.Send(acp.Message{Method: "session/update", Params: acp.Raw(acp.Object{
+					"sessionId": acp.Raw(nativeID), "update": acp.Raw(update),
+				})})
+			}
+			promptID = msg.ID
+			wait, err := p.Start("session/request_permission", acp.Raw(acp.Object{
+				"sessionId": acp.Raw(nativeID),
+				"toolCall":  acp.Raw(map[string]string{"toolCallId": "t1", "title": "run"}),
+				"options": acp.Raw([]map[string]string{
+					{"optionId": "once", "kind": "allow_once"},
+					{"optionId": "always", "kind": "allow_always"},
+				}),
+			}))
+			if err != nil {
+				os.Exit(3)
+			}
+			go func() {
+				res, rpcErr := wait(context.Background())
+				outcome := acp.Decode[acp.Object](acp.Decode[acp.Object](res)["outcome"])
+				if rpcErr == nil && acp.Decode[string](outcome["optionId"]) == "once" {
+					_ = p.Send(acp.Message{Method: "session/update", Params: acp.Raw(acp.Object{
+						"sessionId": acp.Raw(nativeID), "update": acp.Raw(toolUpdate("", "t1", "completed")),
+					})})
+					p.Reply(promptID, acp.Raw(map[string]string{"stopReason": "end_turn"}), nil)
+				}
+			}()
+		}
+	})
+}
+
+func toolUpdate(kind, id, status string) acp.Object {
+	update := acp.Object{"sessionUpdate": acp.Raw("tool_call_update"), "toolCallId": acp.Raw(id)}
+	if kind != "" {
+		update["sessionUpdate"] = acp.Raw("tool_call")
+		update["kind"] = acp.Raw(kind)
+	}
+	if status != "" {
+		update["status"] = acp.Raw(status)
+	}
+	return update
+}
+
+func TestBackendHistoryAcrossReconnect(t *testing.T) {
+	for _, mode := range []string{"reference", "archive"} {
+		t.Run(mode, func(t *testing.T) {
+			testBackendHistory(t, mode == "archive")
+		})
+	}
+}
+
+func testBackendHistory(t *testing.T, archive bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cwd, store := t.TempDir(), session.Store(t.TempDir())
+	var mu sync.Mutex
+	nativeHistory := make(map[string][]acp.Object)
+	var offline bool
+	var definitions []backend.Definition
+	var pools []*pool.Pool
+	for _, name := range []string{"codex", "cursor"} {
+		model := acp.Raw([]acp.Object{{
+			"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"),
+			"currentValue": acp.Raw("default"),
+			"options":      acp.Raw([]map[string]string{{"value": "default", "name": "Default"}}),
+		}})
+		definition := backend.Definition{ID: name, Name: name, Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+			peer := acp.NewPeer(in, out)
+			return peer.Read(func(msg acp.Message) {
+				mu.Lock()
+				defer mu.Unlock()
+				params := acp.Decode[acp.Object](msg.Params)
+				id := acp.Decode[string](params["sessionId"])
+				result := acp.Object{"configOptions": model}
+				switch msg.Method {
+				case "initialize":
+					result = acp.Object{"protocolVersion": acp.Raw(1), "agentCapabilities": acp.Raw(map[string]bool{"loadSession": true})}
+				case "session/new":
+					id = name + "-native"
+					if _, exists := nativeHistory[id]; exists {
+						peer.Reply(msg.ID, nil, acp.Failure(-32603, "native session was recreated"))
+						return
+					}
+					nativeHistory[id] = nil
+					result["sessionId"] = acp.Raw(id)
+				case "session/load":
+					events, exists := nativeHistory[id]
+					if offline || !exists || id != name+"-native" {
+						peer.Reply(msg.ID, nil, acp.Failure(-32603, "native history unavailable"))
+						return
+					}
+					for _, event := range events {
+						sendHistoryTestEvent(peer, id, event)
+					}
+					if len(events) != 0 {
+						content := acp.Decode[acp.Object](events[0]["content"])
+						marker := acp.Decode[string](content["text"])
+						sendHistoryTestTitle(peer, id, marker)
+					}
+				case "session/prompt":
+					blocks := acp.Decode[[]acp.Object](params["prompt"])
+					if id != name+"-native" || len(blocks) != 2 {
+						peer.Reply(msg.ID, nil, acp.Failure(-32603, "wrong native ID or prompt"))
+						return
+					}
+					question := acp.Decode[string](blocks[1]["text"])
+					context := acp.Decode[string](blocks[0]["text"])
+					firstPrompt := len(nativeHistory[id]) == 0
+					for _, previous := range []string{"one", "two", "three"} {
+						want := question == "question-two" && previous == "one" ||
+							question == "question-three" && previous == "two" ||
+							question == "question-four" && previous == "three"
+						if strings.Contains(context, "question-"+previous) != want {
+							peer.Reply(msg.ID, nil, acp.Failure(-32603, "incorrect handoff for "+question+": "+context))
+							return
+						}
+					}
+					for _, block := range blocks {
+						nativeHistory[id] = append(nativeHistory[id], acp.Object{
+							"sessionUpdate": acp.Raw("user_message_chunk"), "content": acp.Raw(block),
+						})
+					}
+					answer := acp.Object{
+						"sessionUpdate": acp.Raw("agent_message_chunk"),
+						"content":       acp.Raw(map[string]string{"type": "text", "text": "answer-" + strings.TrimPrefix(question, "question-")}),
+					}
+					nativeHistory[id] = append(nativeHistory[id], answer)
+					sendHistoryTestEvent(peer, id, answer)
+					if firstPrompt {
+						sendHistoryTestTitle(peer, id, context)
+					}
+					result = acp.Object{"stopReason": acp.Raw("end_turn")}
+				}
+				peer.Reply(msg.ID, acp.Raw(result), nil)
+			})
+		}}
+		instance := pool.New(ctx, definition, cwd)
+		pools = append(pools, instance)
+		definitions = append(definitions, instance.Definition())
+	}
+	defer func() {
+		cancel()
+		for _, instance := range pools {
+			instance.Wait()
+		}
+	}()
+
+	connect := func() (*acp.Peer, chan acp.Message, func()) {
+		in, out := net.Pipe()
+		deadline, _ := ctx.Deadline()
+		_ = in.SetDeadline(deadline)
+		events := make(chan acp.Message, 64)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer out.Close()
+			_ = session.Serve(ctx, out, out, definitions, "codex", store, session.Options{
+				Archive: archive, KeepBackendsWarm: true, ModelCatalog: func(string) json.RawMessage { return nil },
+			})
+		}()
+		peer := acp.NewPeer(in, in)
+		go func() { _ = peer.Read(func(event acp.Message) { events <- event }) }()
+		return peer, events, func() {
+			_ = in.Close()
+			<-done
+		}
+	}
+	peer, liveEvents, closeFirst := connect()
+	defer closeFirst()
+	call := func(method string, params any) acp.Object {
+		t.Helper()
+		result, err := peer.Call(ctx, method, acp.Raw(params))
+		if err != nil {
+			t.Fatalf("%s: %+v", method, err)
+		}
+		return acp.Decode[acp.Object](result)
+	}
+	init := map[string]int{"protocolVersion": 1}
+	call("initialize", init)
+	id := acp.Decode[string](call("session/new", map[string]string{"cwd": cwd})["sessionId"])
+	selectModel := func(name string) {
+		call("session/set_model", map[string]string{"sessionId": id, "modelId": name + "/default"})
+	}
+	prompt := func(question string) {
+		call("session/prompt", map[string]any{
+			"sessionId": id, "prompt": []map[string]string{{"type": "text", "text": "question-" + question}},
+		})
+	}
+	prompt("one")
+	assertHistoryTestTitle(t, ctx, liveEvents, "question-one")
+	selectModel("cursor")
+	prompt("two")
+	selectModel("codex")
+	prompt("three")
+	closeFirst()
+
+	records, err := store.List()
+	if err != nil || len(records) != 1 {
+		t.Fatalf("list persisted sessions: %+v, %v", records, err)
+	}
+	record := records[0]
+	if record.ID != id || record.Backend != "codex" || record.NativeID != "codex-native" {
+		t.Fatalf("unexpected persisted session binding: %+v", record)
+	}
+
+	data, err := os.ReadFile(filepath.Join(string(store), id+".json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "answer-two") != archive {
+		t.Fatalf("incorrect storage for archive=%t", archive)
+	}
+	reopen := func() (chan acp.Message, func()) {
+		var updates chan acp.Message
+		var closeConn func()
+		peer, updates, closeConn = connect()
+		call("initialize", init)
+		call("session/load", map[string]string{"sessionId": id, "cwd": cwd})
+		return updates, closeConn
+	}
+	events, closeSecond := reopen()
+	defer closeSecond()
+	var replay []string
+	for len(events) > 0 && len(replay) < 6 {
+		event := <-events
+		update := acp.Decode[acp.Object](acp.Decode[acp.Object](event.Params)["update"])
+		if update == nil {
+			continue
+		}
+		text := acp.Decode[string](acp.Decode[acp.Object](update["content"])["text"])
+		replay = append(replay, text)
+	}
+	if strings.Join(replay, ",") != "question-one,answer-one,question-two,answer-two,question-three,answer-three" {
+		t.Fatalf("replay = %q", replay)
+	}
+	assertHistoryTestTitle(t, ctx, events, "question-one")
+	selectModel("cursor")
+	prompt("four")
+	closeSecond()
+	if archive {
+		mu.Lock()
+		offline = true
+		mu.Unlock()
+		events, closeOffline := reopen()
+		defer closeOffline()
+		var found bool
+		for len(events) > 0 {
+			found = found || strings.Contains(string((<-events).Params), "answer-four")
+			if found {
+				break
+			}
+		}
+		if !found {
+			t.Fatal("archive did not replay while the native backend was offline")
+		}
+	}
+}
+
+func assertHistoryTestTitle(t *testing.T, ctx context.Context, events <-chan acp.Message, want string) {
+	t.Helper()
+	for {
+		select {
+		case msg := <-events:
+			update := acp.Decode[acp.Object](acp.Decode[acp.Object](msg.Params)["update"])
+			if acp.Decode[string](update["sessionUpdate"]) == "session_info_update" {
+				if got := acp.Decode[string](update["title"]); got != want {
+					t.Fatalf("title = %q, want %q", got, want)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for title %q: %v", want, ctx.Err())
+		}
+	}
+}
+
+func sendHistoryTestTitle(peer *acp.Peer, nativeID, markedPrompt string) {
+	sendHistoryTestEvent(peer, nativeID, acp.Object{
+		"sessionUpdate": acp.Raw("session_info_update"),
+		"title":         acp.Raw(strings.Join(strings.Fields(markedPrompt), " ")),
+	})
+}
+
+func sendHistoryTestEvent(peer *acp.Peer, nativeID string, event acp.Object) {
+	_ = peer.Send(acp.Message{Method: "session/update", Params: acp.Raw(acp.Object{
+		"sessionId": acp.Raw(nativeID), "update": acp.Raw(event),
+	})})
+}
+
+func TestDeferredOptionUnifiedCrossBackend(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cwd, store := t.TempDir(), session.Store(t.TempDir())
+
+	var mu sync.Mutex
+	turn1Entered := make(chan struct{})
+	releaseTurn1 := make(chan struct{})
+	var eventsLog []string
+	var definitions []backend.Definition
+	var pools []*pool.Pool
+
+	for _, name := range []string{"codex", "cursor"} {
+		def := backend.Definition{ID: name, Name: name, Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+			peer := acp.NewPeer(in, out)
+			currentModel := "default"
+			currentThought := "medium"
+			return peer.Read(func(msg acp.Message) {
+				params := acp.Decode[acp.Object](msg.Params)
+				id := acp.Decode[string](params["sessionId"])
+				buildOpts := func() json.RawMessage {
+					opts := []acp.Object{{
+						"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"),
+						"currentValue": acp.Raw(currentModel),
+						"options":      acp.Raw([]map[string]string{{"value": "default", "name": "Default"}, {"value": "fast", "name": "Fast"}}),
+					}}
+					if name == "codex" {
+						opts = append(opts, acp.Object{
+							"id": acp.Raw("thought_level"), "category": acp.Raw("thought_level"), "type": acp.Raw("select"),
+							"currentValue": acp.Raw(currentThought),
+							"options":      acp.Raw([]map[string]string{{"value": "low", "name": "Low"}, {"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}}),
+						})
+					}
+					return acp.Raw(opts)
+				}
+				switch msg.Method {
+				case "initialize":
+					peer.Reply(msg.ID, acp.Raw(acp.Object{"protocolVersion": acp.Raw(1), "agentCapabilities": acp.Raw(map[string]bool{"loadSession": true})}), nil)
+				case "session/new":
+					peer.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw(name + "-native"), "configOptions": buildOpts()}), nil)
+				case "session/set_config_option":
+					cfgID := acp.Decode[string](params["configId"])
+					val := acp.Decode[string](params["value"])
+					mu.Lock()
+					eventsLog = append(eventsLog, name+":set:"+cfgID+"="+val)
+					mu.Unlock()
+					if cfgID == "model" {
+						currentModel = val
+					} else if cfgID == "thought_level" {
+						currentThought = val
+					}
+					peer.Reply(msg.ID, acp.Raw(acp.Object{"configOptions": buildOpts()}), nil)
+				case "session/prompt":
+					blocks := acp.Decode[[]acp.Object](params["prompt"])
+					text := acp.Decode[string](blocks[len(blocks)-1]["text"])
+					if name == "codex" && strings.Contains(text, "turn-one") {
+						mu.Lock()
+						eventsLog = append(eventsLog, "codex:prompt-start")
+						mu.Unlock()
+						close(turn1Entered)
+						<-releaseTurn1
+						mu.Lock()
+						eventsLog = append(eventsLog, "codex:prompt-end:"+currentModel+":"+currentThought)
+						mu.Unlock()
+					} else {
+						mu.Lock()
+						eventsLog = append(eventsLog, name+":prompt:"+currentModel+":"+text)
+						mu.Unlock()
+					}
+					_ = peer.Send(acp.Message{Method: "session/update", Params: acp.Raw(acp.Object{
+						"sessionId": acp.Raw(id),
+						"update":    acp.Raw(acp.Object{"sessionUpdate": acp.Raw("agent_message_chunk"), "content": acp.Raw(map[string]string{"type": "text", "text": "reply-from-" + name})}),
+					})})
+					peer.Reply(msg.ID, acp.Raw(acp.Object{"stopReason": acp.Raw("end_turn")}), nil)
+				}
+			})
+		}}
+		instance := pool.New(ctx, def, cwd)
+		pools = append(pools, instance)
+		definitions = append(definitions, instance.Definition())
+	}
+	defer func() {
+		cancel()
+		for _, instance := range pools {
+			instance.Wait()
+		}
+	}()
+
+	in, out := net.Pipe()
+	deadline, _ := ctx.Deadline()
+	_ = in.SetDeadline(deadline)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer out.Close()
+		_ = session.Serve(ctx, out, out, definitions, "codex", store, session.Options{
+			KeepBackendsWarm: true,
+			ModelCatalog: func(id string) json.RawMessage {
+				return acp.Raw([]acp.Object{{
+					"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"),
+					"currentValue": acp.Raw("default"),
+					"options":      acp.Raw([]map[string]string{{"value": "default", "name": "Default"}, {"value": "fast", "name": "Fast"}}),
+				}})
+			},
+		})
+	}()
+	client := acp.NewPeer(in, in)
+	updates := make(chan acp.Message, 32)
+	go func() { _ = client.Read(func(msg acp.Message) { updates <- msg }) }()
+	defer func() {
+		_ = in.Close()
+		<-done
+	}()
+
+	call := func(method string, params any) acp.Object {
+		t.Helper()
+		res, err := client.Call(ctx, method, acp.Raw(params))
+		if err != nil {
+			t.Fatalf("%s: %+v", method, err)
+		}
+		return acp.Decode[acp.Object](res)
+	}
+	call("initialize", map[string]int{"protocolVersion": 1})
+	sid := acp.Decode[string](call("session/new", map[string]string{"cwd": cwd})["sessionId"])
+
+	waitTurn1, rpcErr := client.Start("session/prompt", acp.Raw(map[string]any{
+		"sessionId": sid,
+		"prompt":    []map[string]string{{"type": "text", "text": "turn-one"}},
+	}))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	<-turn1Entered
+
+	// Another concurrent prompt must still fail with session is busy.
+	if _, busyErr := client.Call(ctx, "session/prompt", acp.Raw(map[string]any{
+		"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "concurrent"}},
+	})); busyErr == nil || busyErr.Message != "session is busy" {
+		t.Fatalf("expected session is busy for concurrent prompt, got %+v", busyErr)
+	}
+
+	// Unknown model must still fail immediately while busy.
+	if _, badErr := client.Call(ctx, "session/set_config_option", acp.Raw(map[string]string{
+		"sessionId": sid, "configId": "acpcli/model", "value": "unknown/x",
+	})); badErr == nil || badErr.Code != -32602 {
+		t.Fatalf("expected invalid params for unknown model, got %+v", badErr)
+	}
+
+	// Queue multiple changes while busy; latest per option wins.
+	call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "thought_level", "value": "low"})
+	resThought := call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "thought_level", "value": "high"})
+	resModel := call("session/set_model", map[string]string{"sessionId": sid, "modelId": "cursor/fast"})
+
+	opts := acp.Decode[[]acp.Object](resModel["configOptions"])
+	if acp.Decode[string](opts[0]["currentValue"]) != "cursor/fast" || acp.Decode[string](opts[1]["currentValue"]) != "high" {
+		t.Fatalf("expected optimistic configOptions, got model=%s thought=%s", resModel["configOptions"], resThought["configOptions"])
+	}
+
+	// Current turn must not have been changed yet.
+	mu.Lock()
+	if len(eventsLog) != 1 || eventsLog[0] != "codex:prompt-start" {
+		t.Fatalf("unexpected backend calls while turn 1 is active: %v", eventsLog)
+	}
+	mu.Unlock()
+
+	close(releaseTurn1)
+	reply1, err1 := waitTurn1(ctx)
+	if err1 != nil || acp.Decode[string](acp.Decode[acp.Object](reply1)["stopReason"]) != "end_turn" {
+		t.Fatalf("turn 1 failed: %s %+v", reply1, err1)
+	}
+
+	// Wait for config_option_update reflecting cursor's real options after turn 1.
+	var sawConfigUpdate bool
+	for !sawConfigUpdate {
+		select {
+		case msg := <-updates:
+			u := acp.Decode[acp.Object](acp.Decode[acp.Object](msg.Params)["update"])
+			if acp.Decode[string](u["sessionUpdate"]) == "config_option_update" {
+				cfg := acp.Decode[[]acp.Object](u["configOptions"])
+				if len(cfg) == 1 && acp.Decode[string](cfg[0]["currentValue"]) == "cursor/fast" {
+					sawConfigUpdate = true
+				}
+			}
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for config_option_update after turn 1")
+		}
+	}
+
+	// Next prompt runs on cursor/fast without needing any extra call.
+	call("session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []map[string]string{{"type": "text", "text": "turn-two"}},
+	})
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		"codex:prompt-start",
+		"codex:prompt-end:default:medium",
+		"codex:set:thought_level=high",
+		"cursor:set:model=fast",
+		"cursor:prompt:fast:turn-two",
+	}
+	if !slices.Equal(eventsLog, want) {
+		t.Fatalf("eventsLog = %v, want %v", eventsLog, want)
+	}
+}
+
+func TestDeferredOptionStdioCancelledTurnAndFailureRevert(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cwd, store := t.TempDir(), session.Store(t.TempDir())
+
+	var mu sync.Mutex
+	turn1Entered := make(chan struct{})
+	turn3Entered := make(chan struct{})
+	releaseTurn3 := make(chan struct{})
+	var eventsLog []string
+	var promptID []byte
+
+	def := backend.Definition{ID: "claude", Name: "Claude", Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+		peer := acp.NewPeer(in, out)
+		thought := "medium"
+		mode := "default"
+		return peer.Read(func(msg acp.Message) {
+			params := acp.Decode[acp.Object](msg.Params)
+			buildOpts := func() json.RawMessage {
+				return acp.Raw([]acp.Object{
+					{"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"), "currentValue": acp.Raw("sonnet"), "options": acp.Raw([]map[string]string{{"value": "sonnet", "name": "Sonnet"}})},
+					{"id": acp.Raw("thought_level"), "category": acp.Raw("thought_level"), "type": acp.Raw("select"), "currentValue": acp.Raw(thought), "options": acp.Raw([]map[string]string{{"value": "medium", "name": "Medium"}, {"value": "high", "name": "High"}})},
+					{"id": acp.Raw("mode"), "category": acp.Raw("mode"), "type": acp.Raw("select"), "currentValue": acp.Raw(mode), "options": acp.Raw([]map[string]string{{"value": "default", "name": "Default"}, {"value": "plan", "name": "Plan"}})},
+				})
+			}
+			switch msg.Method {
+			case "initialize":
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"protocolVersion": acp.Raw(1)}), nil)
+			case "session/new":
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw("claude-native"), "configOptions": buildOpts()}), nil)
+			case "session/set_config_option":
+				cfgID := acp.Decode[string](params["configId"])
+				val := acp.Decode[string](params["value"])
+				if val == "invalid" {
+					peer.Reply(msg.ID, nil, acp.Failure(-32602, "invalid value"))
+					return
+				}
+				mu.Lock()
+				eventsLog = append(eventsLog, "set_config:"+cfgID+"="+val)
+				mu.Unlock()
+				if cfgID == "thought_level" {
+					thought = val
+				}
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"configOptions": buildOpts()}), nil)
+			case "session/set_mode":
+				mode = acp.Decode[string](params["modeId"])
+				mu.Lock()
+				eventsLog = append(eventsLog, "set_mode:"+mode)
+				mu.Unlock()
+				peer.Reply(msg.ID, acp.Raw(acp.Object{}), nil)
+			case "session/prompt":
+				text := acp.Decode[string](acp.Decode[[]acp.Object](params["prompt"])[0]["text"])
+				if text == "turn-one" {
+					promptID = msg.ID
+					close(turn1Entered)
+					return
+				}
+				if text == "turn-three" {
+					close(turn3Entered)
+					<-releaseTurn3
+				}
+				mu.Lock()
+				eventsLog = append(eventsLog, "prompt:"+thought+":"+mode+":"+text)
+				mu.Unlock()
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"stopReason": acp.Raw("end_turn")}), nil)
+			case "session/cancel":
+				mu.Lock()
+				eventsLog = append(eventsLog, "cancelled:"+thought+":"+mode)
+				mu.Unlock()
+				peer.Reply(promptID, acp.Raw(acp.Object{"stopReason": acp.Raw("cancelled")}), nil)
+			}
+		})
+	}}
+
+	in, out := net.Pipe()
+	deadline, _ := ctx.Deadline()
+	_ = in.SetDeadline(deadline)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		defer out.Close()
+		_ = session.Serve(ctx, out, out, []backend.Definition{def, {ID: "codex", Name: "Codex"}}, "claude", store, session.Options{})
+	}()
+	client := acp.NewPeer(in, in)
+	updates := make(chan acp.Message, 32)
+	go func() { _ = client.Read(func(msg acp.Message) { updates <- msg }) }()
+	defer func() {
+		_ = in.Close()
+		<-done
+	}()
+
+	call := func(method string, params any) acp.Object {
+		t.Helper()
+		res, err := client.Call(ctx, method, acp.Raw(params))
+		if err != nil {
+			t.Fatalf("%s: %+v", method, err)
+		}
+		return acp.Decode[acp.Object](res)
+	}
+	call("initialize", map[string]int{"protocolVersion": 1})
+	sid := acp.Decode[string](call("session/new", map[string]string{"cwd": cwd})["sessionId"])
+
+	waitTurn1, rpcErr := client.Start("session/prompt", acp.Raw(map[string]any{
+		"sessionId": sid,
+		"prompt":    []map[string]string{{"type": "text", "text": "turn-one"}},
+	}))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	<-turn1Entered
+
+	// Switching backend after prompt started in stdio mode is still rejected.
+	if _, err := client.Call(ctx, "session/set_config_option", acp.Raw(map[string]string{
+		"sessionId": sid, "configId": "acpcli/backend", "value": "codex",
+	})); err == nil || !strings.Contains(err.Message, "backend is locked") {
+		t.Fatalf("expected backend locked error, got %+v", err)
+	}
+
+	// Unprefixed/wrong-prefixed model in stdio mode is still rejected.
+	if _, err := client.Call(ctx, "session/set_config_option", acp.Raw(map[string]string{
+		"sessionId": sid, "configId": "model", "value": "wrong/sonnet",
+	})); err == nil || !strings.Contains(err.Message, "expected a model ID prefixed by claude/") {
+		t.Fatalf("expected prefix error, got %+v", err)
+	}
+
+	// Valid native options and set_mode succeed immediately while busy.
+	call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "thought_level", "value": "high"})
+	call("session/set_mode", map[string]string{"sessionId": sid, "modeId": "plan"})
+
+	// Cancel turn 1; deferred options still apply for turn 2.
+	if err := client.Send(acp.Message{Method: "session/cancel", Params: acp.Raw(map[string]string{"sessionId": sid})}); err != nil {
+		t.Fatal(err)
+	}
+	reply1, err1 := waitTurn1(ctx)
+	if err1 != nil || acp.Decode[string](acp.Decode[acp.Object](reply1)["stopReason"]) != "cancelled" {
+		t.Fatalf("cancel result %s, err %+v", reply1, err1)
+	}
+
+	waitConfigUpdate := func(wantThought string) {
+		t.Helper()
+		for {
+			select {
+			case msg := <-updates:
+				u := acp.Decode[acp.Object](acp.Decode[acp.Object](msg.Params)["update"])
+				if acp.Decode[string](u["sessionUpdate"]) == "config_option_update" {
+					for _, opt := range acp.Decode[[]acp.Object](u["configOptions"]) {
+						if acp.Decode[string](opt["id"]) == "thought_level" && acp.Decode[string](opt["currentValue"]) == wantThought {
+							return
+						}
+					}
+				}
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for config_option_update with thought_level=%s", wantThought)
+			}
+		}
+	}
+	waitConfigUpdate("high")
+
+	call("session/prompt", map[string]any{
+		"sessionId": sid,
+		"prompt":    []map[string]string{{"type": "text", "text": "turn-two"}},
+	})
+
+	// If a deferred option is rejected by the backend on apply, config_option_update reverts it.
+	waitTurn3, rpcErr := client.Start("session/prompt", acp.Raw(map[string]any{
+		"sessionId": sid,
+		"prompt":    []map[string]string{{"type": "text", "text": "turn-three"}},
+	}))
+	if rpcErr != nil {
+		t.Fatal(rpcErr)
+	}
+	<-turn3Entered
+	resInvalid := call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "thought_level", "value": "invalid"})
+	var gotThought string
+	for _, opt := range acp.Decode[[]acp.Object](resInvalid["configOptions"]) {
+		if acp.Decode[string](opt["id"]) == "thought_level" {
+			gotThought = acp.Decode[string](opt["currentValue"])
+		}
+	}
+	if gotThought != "invalid" {
+		t.Fatalf("expected optimistic value, got %s", resInvalid["configOptions"])
+	}
+	close(releaseTurn3)
+	if _, err := waitTurn3(ctx); err != nil {
+		t.Fatalf("turn 3 failed: %+v", err)
+	}
+	waitConfigUpdate("high")
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []string{
+		"cancelled:medium:default",
+		"set_config:thought_level=high",
+		"set_mode:plan",
+		"prompt:high:plan:turn-two",
+		"prompt:high:plan:turn-three",
+	}
+	if !slices.Equal(eventsLog, want) {
+		t.Fatalf("eventsLog = %v, want %v", eventsLog, want)
+	}
+}
+
+func TestRouterACP(t *testing.T) {
+	if name := os.Getenv("ACPCLI_TEST_HELPER"); name != "" {
+		mockBackend(os.Args[len(os.Args)-1])
+		os.Exit(0)
+	}
+	cwd := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "workspace-alias")
+	if err := os.Symlink(cwd, alias); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(cwd, ".claude", "skills", "review")
+	if err := os.MkdirAll(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "SKILL.md"), []byte("---\ndescription: Review changes\nargument-hint: path\n---\nReview $ARGUMENTS."), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ACPCLI_TEST_HELPER", "1")
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	routerIn, clientOut := io.Pipe()
+	clientIn, routerOut := io.Pipe()
+	client := acp.NewPeer(clientIn, clientOut)
+	list := []backend.Definition{
+		{ID: "claude", Name: "Claude Code", Command: []string{executable, "-test.run=^TestRouterACP$", "--", "claude"}},
+		{ID: "codex", Name: "Codex", Command: []string{executable, "-test.run=^TestRouterACP$", "--", "codex"}},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		_ = session.Serve(ctx, routerIn, routerOut, list, list[0].ID, session.Store(t.TempDir()), session.Options{})
+		close(done)
+	}()
+	defer func() {
+		cancel()
+		_ = clientOut.Close()
+		_ = clientIn.Close()
+		<-done
+	}()
+
+	events := make(chan acp.Message, 32)
+	go func() {
+		_ = client.Read(func(msg acp.Message) { events <- msg })
+	}()
+	call := func(method string, params any) acp.Object {
+		t.Helper()
+		reply, rpcErr := client.Call(ctx, method, acp.Raw(params))
+		if rpcErr != nil {
+			t.Fatalf("%s: %+v", method, rpcErr)
+		}
+		return acp.Decode[acp.Object](reply)
+	}
+	hello := call("initialize", map[string]int{"protocolVersion": 1})
+	prompt := acp.Decode[acp.Object](acp.Decode[acp.Object](hello["agentCapabilities"])["promptCapabilities"])
+	if !acp.Decode[bool](prompt["image"]) {
+		t.Fatalf("image input is not advertised: %s", hello["agentCapabilities"])
+	}
+	for _, backend := range list {
+		res := call("session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
+		id := acp.Decode[string](res["sessionId"])
+		if backend.ID == "codex" {
+			res = call("session/set_config_option", map[string]any{
+				"sessionId": id, "configId": "acpcli/backend", "value": backend.ID,
+			})
+		}
+		options := acp.Decode[[]acp.Object](res["configOptions"])
+		if id == "" || len(options) != 2 || acp.Decode[string](options[1]["currentValue"]) != backend.ID+"/"+backend.ID+"-model" {
+			t.Fatalf("wrong session or options: %s, %s", id, res["configOptions"])
+		}
+		res = call("session/set_config_option", map[string]string{
+			"sessionId": id, "configId": "model", "value": backend.ID + "/" + backend.ID + "-model",
+		})
+		if len(acp.Decode[[]acp.Object](res["configOptions"])) != 3 {
+			t.Fatalf("reasoning options did not refresh: %s", res["configOptions"])
+		}
+		wait, rpcErr := client.Start("session/prompt", acp.Raw(map[string]any{
+			"sessionId": id,
+			"prompt":    []map[string]string{{"type": "text", "text": "/review router.go"}},
+		}))
+		if rpcErr != nil {
+			t.Fatal(rpcErr)
+		}
+		var sawCommand, sawChunk bool
+	approval:
+		for {
+			select {
+			case msg := <-events:
+				p := acp.Decode[acp.Object](msg.Params)
+				if acp.Decode[string](p["sessionId"]) != id {
+					continue
+				}
+				if msg.Method == "session/request_permission" {
+					client.Reply(msg.ID, acp.Raw(map[string]any{"outcome": map[string]string{"outcome": "selected", "optionId": "deny"}}), nil)
+					break approval
+				}
+				update := acp.Decode[acp.Object](p["update"])
+				switch acp.Decode[string](update["sessionUpdate"]) {
+				case "available_commands_update":
+					sawCommand = strings.Contains(string(update["availableCommands"]), `"review"`)
+				case "agent_message_chunk":
+					sawChunk = strings.Contains(string(update["content"]), "Review router.go.")
+				}
+			case <-ctx.Done():
+				t.Fatal("timed out waiting for approval")
+			}
+		}
+		if !sawCommand || !sawChunk {
+			t.Fatalf("command published = %t, expanded prompt streamed = %t", sawCommand, sawChunk)
+		}
+		if err := client.Send(acp.Message{Method: "session/cancel", Params: acp.Raw(map[string]string{"sessionId": id})}); err != nil {
+			t.Fatal(err)
+		}
+		reply, rpcErr := wait(ctx)
+		if rpcErr != nil || acp.Decode[string](acp.Decode[acp.Object](reply)["stopReason"]) != "cancelled" {
+			t.Fatalf("cancel result %s, error %+v", reply, rpcErr)
+		}
+		call("session/close", map[string]string{"sessionId": id})
+		listed := call("session/list", map[string]string{"cwd": alias})
+		if !strings.Contains(string(listed["sessions"]), id) {
+			t.Fatalf("session missing when listing through workspace alias: %s", listed["sessions"])
+		}
+		_, loadErr := client.Call(ctx, "session/load", acp.Raw(map[string]string{"sessionId": id, "cwd": filepath.Dir(alias)}))
+		if loadErr == nil || loadErr.Code != -32602 {
+			t.Fatalf("load through a different workspace returned error %v", loadErr)
+		}
+		restored := call("session/load", map[string]any{"sessionId": id, "cwd": alias, "mcpServers": []any{}})
+		configs := acp.Decode[[]acp.Object](restored["configOptions"])
+		if len(configs) != 2 || acp.Decode[string](configs[1]["currentValue"]) != backend.ID+"/"+backend.ID+"-model" {
+			t.Fatalf("load returned wrong backend: %s", restored["configOptions"])
+		}
+		for replayed := false; !replayed; {
+			select {
+			case event := <-events:
+				params := acp.Decode[acp.Object](event.Params)
+				if strings.Contains(string(params["update"]), "restored history") {
+					if acp.Decode[string](params["sessionId"]) != id {
+						t.Fatalf("replay used wrong session ID: %s", event.Params)
+					}
+					replayed = true
+				}
+			case <-ctx.Done():
+				t.Fatal("load did not replay history")
+			}
+		}
+		call("session/close", map[string]string{"sessionId": id})
+	}
+}
+
+func mockBackend(name string) {
+	p := acp.NewPeer(os.Stdin, os.Stdout)
+	nativeID := name + "-native"
+	var promptID []byte
+	config := func(category, value string) acp.Object {
+		return acp.Object{"id": acp.Raw(category), "category": acp.Raw(category), "name": acp.Raw(category),
+			"type": acp.Raw("select"), "currentValue": acp.Raw(value),
+			"options": acp.Raw([]map[string]string{{"name": value, "value": value}})}
+	}
+	model := config("model", name+"-model")
+	denial := make(chan bool, 1)
+	_ = p.Read(func(msg acp.Message) {
+		params := acp.Decode[acp.Object](msg.Params)
+		if id := acp.Decode[string](params["sessionId"]); id != "" && id != nativeID {
+			os.Exit(2)
+		}
+		switch msg.Method {
+		case "initialize":
+			p.Reply(msg.ID, acp.Raw(map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]bool{"loadSession": true}}), nil)
+		case "session/new":
+			p.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw(nativeID), "configOptions": acp.Raw([]acp.Object{model})}), nil)
+		case "session/load":
+			_ = p.Send(acp.Message{Method: "session/update", Params: acp.Raw(map[string]any{
+				"sessionId": nativeID,
+				"update":    map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]string{"type": "text", "text": "restored history"}},
+			})})
+			p.Reply(msg.ID, acp.Raw(acp.Object{"configOptions": acp.Raw([]acp.Object{model})}), nil)
+		case "session/set_config_option":
+			p.Reply(msg.ID, acp.Raw(acp.Object{"configOptions": acp.Raw([]acp.Object{model, config("thought_level", "high")})}), nil)
+		case "session/prompt":
+			promptID = msg.ID
+			prompt := acp.Decode[[]acp.Object](params["prompt"])
+			_ = p.Send(acp.Message{Method: "session/update", Params: acp.Raw(acp.Object{
+				"sessionId": acp.Raw(nativeID),
+				"update":    acp.Raw(acp.Object{"sessionUpdate": acp.Raw("agent_message_chunk"), "content": acp.Raw(prompt[0])}),
+			})})
+			wait, err := p.Start("session/request_permission", acp.Raw(acp.Object{"sessionId": acp.Raw(nativeID),
+				"toolCall": acp.Raw(map[string]string{"toolCallId": "review", "title": "Review"}),
+				"options":  acp.Raw([]map[string]string{{"optionId": "deny", "name": "Reject", "kind": "reject_once"}}),
+			}))
+			if err != nil {
+				os.Exit(3)
+			}
+			go func() {
+				res, rpcErr := wait(context.Background())
+				outcome := acp.Decode[acp.Object](acp.Decode[acp.Object](res)["outcome"])
+				denial <- rpcErr == nil && acp.Decode[string](outcome["optionId"]) == "deny"
+			}()
+		case "session/cancel":
+			go func() {
+				if <-denial {
+					p.Reply(promptID, acp.Raw(map[string]string{"stopReason": "cancelled"}), nil)
+				}
+			}()
+		}
+	})
+}
+
+func TestParseToolKinds(t *testing.T) {
+	got, err := session.ParseToolKinds(" read, search ,,think")
+	if err != nil || len(got) != 3 || got[2] != "think" {
+		t.Fatalf("got %v, %v", got, err)
+	}
+	if got, err := session.ParseToolKinds(""); err != nil || len(got) != 0 {
+		t.Fatalf("empty = %v, %v", got, err)
+	}
+	if _, err := session.ParseToolKinds("read,grep"); err == nil {
+		t.Fatal("unknown kind accepted")
+	}
+}

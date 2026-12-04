@@ -1,4 +1,3 @@
-// Package daemon serves ACP over a private local Unix socket.
 package daemon
 
 import (
