@@ -16,15 +16,16 @@ import (
 )
 
 type connection struct {
-	review    *review.Workspace
-	reviewUse sync.RWMutex
-	spec      *backend.Definition
-	peer      *acp.Peer
-	close     func()
-	ctx       context.Context
-	done      chan struct{}
-	nativeID  string
-	tools     *toolFilter // guarded by mu
+	review       *review.Workspace
+	reviewStream *reviewStream
+	reviewUse    sync.RWMutex
+	spec         *backend.Definition
+	peer         *acp.Peer
+	close        func()
+	ctx          context.Context
+	done         chan struct{}
+	nativeID     string
+	tools        *toolFilter // guarded by mu
 
 	mu             sync.Mutex
 	active         bool
@@ -87,12 +88,20 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 		log.Printf("backend launch failed session=%s target=%s error=%q", s.id, spec.ID, err.Error())
 		return nil, nil, acp.Failure(-32603, spec.Name+": "+err.Error())
 	}
-	b := &connection{tools: newToolFilter(s.router.options.HideTools), review: workspace, spec: spec, peer: process.Peer, ctx: process.Context, close: process.Close, done: make(chan struct{}), suppressReplay: suppressReplay}
+	b := &connection{tools: newToolFilter(s.router.options.HideTools), review: workspace, spec: spec, peer: process.Peer, ctx: process.Context, done: make(chan struct{}), suppressReplay: suppressReplay}
+	if workspace != nil {
+		b.reviewStream = newReviewStream(s, b)
+	}
+	b.close = func() {
+		process.Close()
+		b.reviewStream.close()
+	}
 	s.router.processes.Add(1)
 	go func() {
 		defer s.router.processes.Done()
 		defer close(b.done)
 		defer func() {
+			b.reviewStream.close()
 			b.reviewUse.Lock()
 			defer b.reviewUse.Unlock()
 			closeReview(workspace)
@@ -158,7 +167,7 @@ func (b *connection) takeReplay() []acp.Message {
 	defer b.mu.Unlock()
 	replay := b.replay
 	b.replay = nil
-	return replay
+	return rewriteReplayMessages(b.review, replay)
 }
 
 func closeReview(w *review.Workspace) {

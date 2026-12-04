@@ -15,7 +15,8 @@ import (
 )
 
 type Turn struct {
-	upper, real map[string]fs.FileInfo
+	upper, real       map[string]fs.FileInfo
+	upperGit, realGit map[string]fs.FileInfo
 }
 
 func snapshot(root string, upper bool) (map[string]fs.FileInfo, error) {
@@ -65,7 +66,18 @@ func (w *Workspace) Begin() (*Turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &Turn{real: real, upper: upper}, nil
+	realGit, err := snapshotGit(filepath.Join(w.source, ".git"))
+	if err != nil {
+		return nil, err
+	}
+	if err := w.refreshGit(realGit); err != nil {
+		return nil, fmt.Errorf("refresh .git: %w", err)
+	}
+	upperGit, err := snapshotGit(filepath.Join(w.upper, ".git"))
+	if err != nil {
+		return nil, err
+	}
+	return &Turn{real: real, upper: upper, realGit: realGit, upperGit: upperGit}, nil
 }
 
 func (w *Workspace) refreshFile(rel string) error {
@@ -134,7 +146,13 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 			failures = append(failures, fmt.Errorf("%s: %w", rel, err))
 		}
 	}
-	return errors.Join(failures...)
+	if len(failures) != 0 {
+		return errors.Join(failures...)
+	}
+	if apply {
+		return w.syncGit(t)
+	}
+	return nil
 }
 
 func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, string) error) error {

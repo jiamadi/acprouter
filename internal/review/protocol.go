@@ -109,6 +109,106 @@ func mapString(s, from, to string) (string, bool) {
 	return s, false
 }
 
+func (w *Workspace) clientTargets() []string {
+	var targets []string
+	if w.Mount != "" {
+		targets = append(targets, w.Mount)
+	}
+	if w.source != "" && w.source != w.Real && w.source != w.Mount {
+		targets = append(targets, w.source)
+	}
+	return targets
+}
+
+// RewriteText maps mount and source paths in a streamed text chunk back to Real.
+// When final is false, any trailing suffix that may begin a target path (or an
+// exact target awaiting its path-end boundary) is withheld in tail until the
+// next chunk or flush. prev provides a short lookbehind of already-emitted text
+// so file:// prefixes split across chunks are still recognized.
+func (w *Workspace) RewriteText(prev, text string, final bool) (visible, tail string) {
+	return rewriteStreamingText(prev, text, w.clientTargets(), w.Real, final)
+}
+
+const LookbehindLimit = len("file://localhost")
+
+// NextLookbehind appends emitted text to prev and trims to LookbehindLimit.
+func NextLookbehind(prev, emitted string) string {
+	combined := prev + emitted
+	if len(combined) <= LookbehindLimit {
+		return combined
+	}
+	return combined[len(combined)-LookbehindLimit:]
+}
+
+func rewriteStreamingText(prev, text string, targets []string, to string, final bool) (visible, tail string) {
+	if len(targets) == 0 || text == "" {
+		return text, ""
+	}
+	end := len(text)
+	if !final {
+		for _, from := range targets {
+			if from == "" {
+				continue
+			}
+			for n := min(len(text), len(from)-1); n > 0; n-- {
+				if strings.HasSuffix(text, from[:n]) {
+					end = min(end, len(text)-n)
+					break
+				}
+			}
+		}
+	}
+
+	var out strings.Builder
+	written := 0
+	pos := 0
+	for pos < end {
+		idx := -1
+		matchLen := 0
+		for _, from := range targets {
+			if from == "" {
+				continue
+			}
+			i := strings.Index(text[pos:], from)
+			if i < 0 {
+				continue
+			}
+			i += pos
+			if idx < 0 || i < idx || (i == idx && len(from) > matchLen) {
+				idx = i
+				matchLen = len(from)
+			}
+		}
+		if idx < 0 || idx >= end {
+			break
+		}
+		after := idx + matchLen
+		if !isPathStartWithContext(prev, text[:idx]) {
+			pos = idx + 1
+			continue
+		}
+		if after == len(text) && !final {
+			end = min(end, idx)
+			break
+		}
+		if !isPathEnd(text[after:]) {
+			pos = idx + 1
+			continue
+		}
+		out.WriteString(text[written:idx])
+		out.WriteString(to)
+		written = after
+		pos = after
+	}
+	if written == 0 {
+		return text[:end], text[end:]
+	}
+	if written < end {
+		out.WriteString(text[written:end])
+	}
+	return out.String(), text[max(end, written):]
+}
+
 // replaceEmbedded swaps full-path occurrences only: the character
 // before from must not be a path character (letters/digits//_-.,
 // except a file:// or file://localhost prefix), and the character
@@ -117,37 +217,25 @@ func mapString(s, from, to string) (string, bool) {
 // and punctuated paths the old regex missed, without touching
 // sibling names like /a/b-evil.
 func replaceEmbedded(s, from, to string) string {
-	var out strings.Builder
-	rest := s
-	for {
-		i := strings.Index(rest, from)
-		if i < 0 {
-			out.WriteString(rest)
-			break
-		}
-		out.WriteString(rest[:i])
-		after := i + len(from)
-		tail := rest[after:]
-		if !isPathStart(rest, i) || !isPathEnd(tail) {
-			out.WriteString(from)
-			rest = tail
-			continue
-		}
-		out.WriteString(to)
-		rest = tail
-	}
-	return out.String()
+	visible, _ := rewriteStreamingText("", s, []string{from}, to, true)
+	return visible
 }
 
-func isPathStart(s string, i int) bool {
-	if i == 0 {
+func isPathStartWithContext(prev, before string) bool {
+	if before == "" && prev == "" {
 		return true
 	}
-	prefix := s[:i]
-	if strings.HasSuffix(prefix, "file://") || strings.HasSuffix(prefix, "file://localhost") {
+	ctx := before
+	if len(ctx) < LookbehindLimit && prev != "" {
+		if len(prev) > LookbehindLimit-len(ctx) {
+			prev = prev[len(prev)-(LookbehindLimit-len(ctx)):]
+		}
+		ctx = prev + ctx
+	}
+	if strings.HasSuffix(ctx, "file://") || strings.HasSuffix(ctx, "file://localhost") {
 		return true
 	}
-	return !isPathChar(s[i-1])
+	return !isPathChar(ctx[len(ctx)-1])
 }
 
 func isPathEnd(tail string) bool {

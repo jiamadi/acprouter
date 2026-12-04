@@ -41,7 +41,8 @@ func newCommand() *cli.Command {
 					&cli.StringFlag{Name: "prewarm", Value: "codex,cursor,antigravity", Usage: "Comma-separated backends to initialize and open an empty session on"},
 					&cli.BoolFlag{Name: "review", Usage: "Use Linux FUSE workspaces and send text changes back to the ACP client"},
 				}},
-			{Name: "connect", Usage: "Bridge stdin/stdout to the shared ACP service", Action: connectDaemon},
+			{Name: "connect", Usage: "Bridge stdin/stdout to the shared ACP service", Action: connectDaemon,
+				Flags: []cli.Flag{&cli.BoolFlag{Name: "review", Usage: "Override FUSE Review for this connection"}}},
 			{
 				Name:  "session",
 				Usage: "Inspect the local session registry",

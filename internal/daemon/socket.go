@@ -2,7 +2,9 @@
 package daemon
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -12,6 +14,29 @@ import (
 	"path/filepath"
 	"sync"
 )
+
+// ClientOptions override the daemon defaults for one ACP connection.
+type ClientOptions struct {
+	Backend   *string `json:"backend,omitempty"`
+	HideTools *string `json:"hideTools,omitempty"`
+	Review    *bool   `json:"review,omitempty"`
+}
+
+// ACP starts with JSON. An optional NUL-prefixed line carries bridge options.
+func readClientOptions(conn io.ReadWriter) (ClientOptions, io.Reader, error) {
+	reader := bufio.NewReader(conn)
+	var options ClientOptions
+	first, err := reader.Peek(1)
+	if err != nil || first[0] != 0 {
+		return options, reader, err
+	}
+	_, _ = reader.Discard(1)
+	line, err := reader.ReadSlice('\n')
+	if err == nil {
+		err = json.Unmarshal(line, &options)
+	}
+	return options, reader, err
+}
 
 func Serve(ctx context.Context, path string, prepare func() error, client func(context.Context, io.ReadWriter) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -53,7 +78,7 @@ func Serve(ctx context.Context, path string, prepare func() error, client func(c
 	}
 }
 
-func Connect(ctx context.Context, path string, in io.Reader, out io.Writer) error {
+func Connect(ctx context.Context, path string, in io.Reader, out io.Writer, options ClientOptions) error {
 	conn, err := Dial(ctx, path)
 	if err != nil {
 		return err
@@ -61,6 +86,14 @@ func Connect(ctx context.Context, path string, in io.Reader, out io.Writer) erro
 	defer conn.Close()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
+	if options != (ClientOptions{}) {
+		if _, err := conn.Write([]byte{0}); err != nil {
+			return err
+		}
+		if err := json.NewEncoder(conn).Encode(options); err != nil {
+			return err
+		}
+	}
 	go func() {
 		_, _ = io.Copy(conn, in)
 		_ = conn.CloseWrite()

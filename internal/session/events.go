@@ -95,16 +95,40 @@ func (s *session) fromBackend(b *connection, msg acp.Message) {
 		}
 		return
 	}
-	msg = s.update(b, msg)
-	if s.router.options.Archive {
-		if event := historyUpdate(msg); event != nil && acp.Decode[string](event["sessionUpdate"]) != "user_message_chunk" {
-			s.turn.captureEvent(b, event)
+	if b.reviewStream != nil {
+		if chunk, ok := readReviewChunk(msg); ok {
+			if acp.Decode[string](chunk.params["sessionId"]) == b.nativeID {
+				chunk.params["sessionId"] = acp.Raw(s.id)
+			}
+			b.reviewStream.push(chunk)
+			return
 		}
+		b.reviewStream.flush(true)
 	}
+	msg = s.update(b, msg)
+	s.recordUpdate(b, msg)
 	if b.tools.dropMessage(msg) {
 		return
 	}
 	_ = s.router.front.Send(msg)
+}
+
+// recordUpdate captures the same text that is forwarded after Review rewriting.
+func (s *session) recordUpdate(b *connection, msg acp.Message) {
+	if !s.router.options.Archive && s.router.options.ModelCatalog == nil {
+		return
+	}
+	event := historyUpdate(msg)
+	kind := acp.Decode[string](event["sessionUpdate"])
+	if kind == "agent_message_chunk" {
+		content := acp.Decode[acp.Object](event["content"])
+		if acp.Decode[string](content["type"]) == "text" {
+			s.turn.capture(b, acp.Decode[string](content["text"]))
+		}
+	}
+	if s.router.options.Archive && event != nil && kind != "user_message_chunk" {
+		s.turn.captureEvent(b, event)
+	}
 }
 
 func (s *session) update(b *connection, msg acp.Message) acp.Message {
@@ -118,18 +142,20 @@ func (s *session) update(b *connection, msg acp.Message) acp.Message {
 	if msg.Method == "session/update" {
 		update := acp.Decode[acp.Object](params["update"])
 		switch acp.Decode[string](update["sessionUpdate"]) {
-		case "agent_message_chunk":
-			if s.router.options.ModelCatalog != nil || s.router.options.Archive {
-				content := acp.Decode[acp.Object](update["content"])
-				if acp.Decode[string](content["type"]) == "text" {
-					s.turn.capture(b, acp.Decode[string](content["text"]))
-				}
-			}
 		case "available_commands_update":
 			b.commands = acp.Decode[[]acp.Object](update["availableCommands"])
 			update["availableCommands"] = acp.Raw(s.commandList(b))
 		case "current_model_update":
 			prefixModel(update, "currentModelId", b.spec.ID)
+		case "session_info_update":
+			// Backends can derive a title from the prompt we marked for history.
+			if strings.HasPrefix(acp.Decode[string](update["title"]), s.markerPrefix()) {
+				if title := s.promptTitle.Load(); title != nil {
+					update["title"] = acp.Raw(*title)
+				} else {
+					delete(update, "title")
+				}
+			}
 		case "config_option_update":
 			update["configOptions"] = s.snapshotConfig(b, update["configOptions"])
 			if b.active {

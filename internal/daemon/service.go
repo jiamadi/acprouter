@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,13 +44,11 @@ func ServeBackends(ctx context.Context, socket string, store session.Store, defa
 			instance.Wait()
 		}
 	}()
+	pooled := slices.Clone(definitions)
 	for i, definition := range definitions {
 		instance := pool.New(poolCtx, definition, base)
 		shared[definition.ID] = instance
-		// Review tools must inherit the overlay as their process cwd.
-		if !options.Review {
-			definitions[i] = instance.Definition()
-		}
+		pooled[i] = instance.Definition()
 	}
 	options.KeepBackendsWarm = true
 	options.ModelCatalog = func(id string) json.RawMessage {
@@ -61,7 +60,35 @@ func ServeBackends(ctx context.Context, socket string, store session.Store, defa
 	return Serve(ctx, socket, func() error {
 		return prewarmBackends(ctx, shared, prewarm)
 	}, func(ctx context.Context, conn io.ReadWriter) error {
-		return session.Serve(ctx, conn, conn, definitions, defaultBackend, store, options)
+		client, in, err := readClientOptions(conn)
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		backendID, settings := defaultBackend, options
+		if client.Backend != nil {
+			backendID = *client.Backend
+		}
+		if client.HideTools != nil {
+			settings.HideTools, err = session.ParseToolKinds(*client.HideTools)
+			if err != nil {
+				return err
+			}
+		}
+		if client.Review != nil {
+			settings.Review = *client.Review
+		}
+		selected := pooled
+		if settings.Review {
+			if err := review.Check(); err != nil {
+				return err
+			}
+			// Review tools must inherit the overlay as their process cwd.
+			selected = definitions
+		}
+		return session.Serve(ctx, in, conn, selected, backendID, store, settings)
 	})
 }
 

@@ -68,6 +68,11 @@ func testBackendHistory(t *testing.T, archive bool) {
 					for _, event := range events {
 						sendHistoryTestEvent(peer, id, event)
 					}
+					if len(events) != 0 {
+						content := acp.Decode[acp.Object](events[0]["content"])
+						marker := acp.Decode[string](content["text"])
+						sendHistoryTestTitle(peer, id, marker)
+					}
 				case "session/prompt":
 					blocks := acp.Decode[[]acp.Object](params["prompt"])
 					if id != name+"-native" || len(blocks) != 2 {
@@ -76,6 +81,7 @@ func testBackendHistory(t *testing.T, archive bool) {
 					}
 					question := acp.Decode[string](blocks[1]["text"])
 					context := acp.Decode[string](blocks[0]["text"])
+					firstPrompt := len(nativeHistory[id]) == 0
 					for _, previous := range []string{"one", "two", "three"} {
 						want := question == "question-two" && previous == "one" ||
 							question == "question-three" && previous == "two" ||
@@ -96,6 +102,9 @@ func testBackendHistory(t *testing.T, archive bool) {
 					}
 					nativeHistory[id] = append(nativeHistory[id], answer)
 					sendHistoryTestEvent(peer, id, answer)
+					if firstPrompt {
+						sendHistoryTestTitle(peer, id, context)
+					}
 					result = acp.Object{"stopReason": acp.Raw("end_turn")}
 				}
 				peer.Reply(msg.ID, acp.Raw(result), nil)
@@ -132,7 +141,7 @@ func testBackendHistory(t *testing.T, archive bool) {
 			<-done
 		}
 	}
-	peer, _, closeFirst := connect()
+	peer, liveEvents, closeFirst := connect()
 	defer closeFirst()
 	call := func(method string, params any) acp.Object {
 		t.Helper()
@@ -154,6 +163,7 @@ func testBackendHistory(t *testing.T, archive bool) {
 		})
 	}
 	prompt("one")
+	assertHistoryTestTitle(t, ctx, liveEvents, "question-one")
 	selectModel("cursor")
 	prompt("two")
 	selectModel("codex")
@@ -178,7 +188,7 @@ func testBackendHistory(t *testing.T, archive bool) {
 	events, closeSecond := reopen()
 	defer closeSecond()
 	var replay []string
-	for len(events) > 0 {
+	for len(events) > 0 && len(replay) < 6 {
 		event := <-events
 		update := historyUpdate(event)
 		if update == nil {
@@ -190,6 +200,7 @@ func testBackendHistory(t *testing.T, archive bool) {
 	if strings.Join(replay, ",") != "question-one,answer-one,question-two,answer-two,question-three,answer-three" {
 		t.Fatalf("replay = %q", replay)
 	}
+	assertHistoryTestTitle(t, ctx, events, "question-one")
 	selectModel("cursor")
 	prompt("four")
 	closeSecond()
@@ -210,6 +221,31 @@ func testBackendHistory(t *testing.T, archive bool) {
 			t.Fatal("archive did not replay while the native backend was offline")
 		}
 	}
+}
+
+func assertHistoryTestTitle(t *testing.T, ctx context.Context, events <-chan acp.Message, want string) {
+	t.Helper()
+	for {
+		select {
+		case msg := <-events:
+			update := acp.Decode[acp.Object](acp.Decode[acp.Object](msg.Params)["update"])
+			if acp.Decode[string](update["sessionUpdate"]) == "session_info_update" {
+				if got := acp.Decode[string](update["title"]); got != want {
+					t.Fatalf("title = %q, want %q", got, want)
+				}
+				return
+			}
+		case <-ctx.Done():
+			t.Fatalf("waiting for title %q: %v", want, ctx.Err())
+		}
+	}
+}
+
+func sendHistoryTestTitle(peer *acp.Peer, nativeID, markedPrompt string) {
+	sendHistoryTestEvent(peer, nativeID, acp.Object{
+		"sessionUpdate": acp.Raw("session_info_update"),
+		"title":         acp.Raw(strings.Join(strings.Fields(markedPrompt), " ")),
+	})
 }
 
 func sendHistoryTestEvent(peer *acp.Peer, nativeID string, event acp.Object) {

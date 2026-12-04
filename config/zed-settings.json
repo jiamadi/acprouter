@@ -1,0 +1,13 @@
+{
+  "agent_servers": {
+    "acp-router": {
+      "type": "custom",
+      "command": "/home/yu/go/src/github.com/jiamadi/acprouter/bin/acp-router",
+      "args": [
+        "--backend", "codex",
+        "--hide-tools", "read,search,execute",
+        "connect", "--review"
+      ]
+    }
+  }
+}

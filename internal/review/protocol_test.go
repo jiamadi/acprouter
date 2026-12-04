@@ -92,3 +92,52 @@ func TestToClientAlsoMapsSource(t *testing.T) {
 		t.Fatalf("got %s, want /a/real/x", got["cwd"])
 	}
 }
+
+func TestRewriteTextAcrossAllSplits(t *testing.T) {
+	w := &Workspace{
+		Real:   "/home/yu/proj/acprouter",
+		Mount:  "/tmp/acprouter-3626616242/view/acprouter",
+		source: "/data/proj/acprouter",
+	}
+	input := "See [a](file://" + w.Mount + "/main.go#L1-L2), " +
+		"`" + w.Mount + "/x.go`, " +
+		"file://localhost" + w.source + "/y.go, " +
+		"sibling " + w.Mount + "-evil/z.go, " +
+		"nested /other" + w.Mount + "/k.go, " +
+		"and bare " + w.Mount
+	want := "See [a](file://" + w.Real + "/main.go#L1-L2), " +
+		"`" + w.Real + "/x.go`, " +
+		"file://localhost" + w.Real + "/y.go, " +
+		"sibling " + w.Mount + "-evil/z.go, " +
+		"nested /other" + w.Mount + "/k.go, " +
+		"and bare " + w.Real
+
+	for split := range len(input) + 1 {
+		v1, tail := w.RewriteText("", input[:split], false)
+		prev := NextLookbehind("", v1)
+		v2, rem := w.RewriteText(prev, tail+input[split:], true)
+		if rem != "" {
+			t.Fatalf("split %d: unexpected remaining tail %q", split, rem)
+		}
+		if v1+v2 != want {
+			t.Fatalf("split %d:\n got: %q\nwant: %q", split, v1+v2, want)
+		}
+	}
+
+	// Verify small 3-byte chunks also preserve exact output.
+	var out, prev, tail string
+	for i := 0; i < len(input); i += 3 {
+		end := min(i+3, len(input))
+		v, nextTail := w.RewriteText(prev, tail+input[i:end], false)
+		out += v
+		prev = NextLookbehind(prev, v)
+		tail = nextTail
+	}
+	v, rem := w.RewriteText(prev, tail, true)
+	if rem != "" {
+		t.Fatalf("final tail = %q", rem)
+	}
+	if out+v != want {
+		t.Fatalf("3-byte chunks:\n got: %q\nwant: %q", out+v, want)
+	}
+}

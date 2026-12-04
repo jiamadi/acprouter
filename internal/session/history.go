@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/jiamadi/acpcli/internal/acp"
 )
@@ -49,6 +50,21 @@ func (s *session) markPrompt(params acp.Object, number int, context string) {
 	marker := fmt.Sprintf("%s%d]\n%s%s\n", s.markerPrefix(), number, context, s.endHistoryContext(number))
 	blocks := acp.Decode[[]acp.Object](params["prompt"])
 	params["prompt"] = acp.Raw(append([]acp.Object{{"type": acp.Raw("text"), "text": acp.Raw(marker)}}, blocks...))
+}
+
+func (s *session) rememberPromptTitle(text string) {
+	if s.promptTitle.Load() != nil {
+		return
+	}
+	title := strings.Join(strings.Fields(text), " ")
+	if title == "" || strings.HasPrefix(title, s.markerPrefix()) {
+		return
+	}
+	const maxTitleRunes = 256
+	if utf8.RuneCountInString(title) > maxTitleRunes {
+		title = strings.TrimRight(string([]rune(title)[:maxTitleRunes-1]), " ") + "…"
+	}
+	s.promptTitle.CompareAndSwap(nil, &title)
 }
 
 func historyUpdate(msg acp.Message) acp.Object {
@@ -105,6 +121,10 @@ func (s *session) appendHistory(events []acp.Object) {
 	// Stored events stay complete; only what is replayed to the client is filtered.
 	hide := newToolFilter(s.router.options.HideTools)
 	for _, event := range events {
+		if s.promptTitle.Load() == nil && acp.Decode[string](event["sessionUpdate"]) == "user_message_chunk" {
+			content := acp.Decode[acp.Object](event["content"])
+			s.rememberPromptTitle(acp.Decode[string](content["text"]))
+		}
 		if hide.dropUpdate(event) {
 			continue
 		}

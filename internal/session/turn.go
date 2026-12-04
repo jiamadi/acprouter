@@ -104,6 +104,7 @@ func (s *session) prompt(b *connection, params acp.Object, userText string, orig
 			t.mu.Unlock()
 			return nil, err
 		}
+		s.rememberPromptTitle(userText)
 		s.markPrompt(params, number, s.handoffText(b))
 	}
 	if b.review != nil {
@@ -120,6 +121,7 @@ func (s *session) prompt(b *connection, params acp.Object, userText string, orig
 		return nil, err
 	}
 	result, err := wait(b.ctx)
+	b.reviewStream.flush(true)
 	var writebackErr *acp.Error
 	if reviewTurn != nil {
 		t.mu.Lock()

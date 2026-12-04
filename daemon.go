@@ -61,5 +61,19 @@ func connectDaemon(ctx context.Context, command *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	return daemon.Connect(ctx, socketPath(command, store), os.Stdin, os.Stdout)
+	root := command.Root()
+	var options daemon.ClientOptions
+	if root.IsSet("backend") {
+		value := root.String("backend")
+		options.Backend = &value
+	}
+	if root.IsSet("hide-tools") {
+		value := root.String("hide-tools")
+		options.HideTools = &value
+	}
+	if command.IsSet("review") {
+		value := command.Bool("review")
+		options.Review = &value
+	}
+	return daemon.Connect(ctx, socketPath(command, store), os.Stdin, os.Stdout, options)
 }

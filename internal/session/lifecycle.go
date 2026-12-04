@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 
 	"github.com/jiamadi/acpcli/internal/acp"
 	"github.com/jiamadi/acpcli/internal/skill"
@@ -36,6 +37,7 @@ type session struct {
 
 	skills        skill.Catalog
 	historyReplay []acp.Message
+	promptTitle   atomic.Pointer[string]
 	releaseRecord func()
 }
 
