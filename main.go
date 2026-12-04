@@ -11,7 +11,6 @@ import (
 
 	"github.com/urfave/cli/v3"
 
-	"github.com/jiamadi/acpcli/internal/providers"
 	"github.com/jiamadi/acpcli/internal/session"
 )
 
@@ -26,20 +25,22 @@ func main() {
 
 func newCommand() *cli.Command {
 	return &cli.Command{
-		Name:  "acpcli",
+		Name:  "acp-router",
 		Usage: "ACP Router for agent backends and local sessions",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "socket", Sources: cli.EnvVars("ACPCLI_SOCKET"), Usage: "Local daemon socket path"},
-			&cli.BoolFlag{Name: "keep-backends-warm", Usage: "Keep previously selected backends alive until the session closes"},
 			&cli.StringFlag{Name: "backend", Value: "claude", Usage: "Default backend for new sessions"},
 			&cli.StringFlag{Name: "approval", Value: "full", Sources: cli.EnvVars("ACPCLI_APPROVAL"), Usage: "Approval level: ask, edit, or full (全部授权). One level for every backend, or per backend as antigravity=full,cursor=ask"},
+			&cli.StringFlag{Name: "hide-tools", Sources: cli.EnvVars("ACPCLI_HIDE_TOOLS"), Usage: "Comma-separated ACP tool kinds to hide from the client (empty shows all): " + strings.Join(session.ToolKinds, ", ")},
 			&cli.StringFlag{Name: "history", Value: "reference", Sources: cli.EnvVars("ACPCLI_HISTORY"), Usage: "Session history storage: reference or archive"},
 			&cli.StringFlag{Name: "state-dir", Sources: cli.EnvVars("ACPCLI_STATE_DIR"), Usage: "Session registry directory"},
 		},
-		Action: serveACP,
 		Commands: []*cli.Command{
 			{Name: "daemon", Usage: "Run a shared ACP service on a local Unix socket", Action: serveDaemon,
-				Flags: []cli.Flag{&cli.StringFlag{Name: "prewarm", Value: "codex,cursor,antigravity", Usage: "Comma-separated backends to initialize and open an empty session on"}}},
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "prewarm", Value: "codex,cursor,antigravity", Usage: "Comma-separated backends to initialize and open an empty session on"},
+					&cli.BoolFlag{Name: "review", Usage: "Use Linux FUSE workspaces and send text changes back to the ACP client"},
+				}},
 			{Name: "connect", Usage: "Bridge stdin/stdout to the shared ACP service", Action: connectDaemon},
 			{
 				Name:  "session",
@@ -51,35 +52,6 @@ func newCommand() *cli.Command {
 				}},
 			}},
 	}
-}
-
-func serveACP(ctx context.Context, command *cli.Command) error {
-	if err := checkArguments(command); err != nil {
-		return err
-	}
-	closeLog, err := configureACPLog()
-	if err != nil {
-		return err
-	}
-	defer closeLog()
-	store, err := openStore(command.String("state-dir"))
-	if err != nil {
-		return err
-	}
-	approval, err := providers.ApprovalSpec(command.String("approval"), command.IsSet("approval"))
-	if err != nil {
-		return err
-	}
-	definitions, err := providers.Configured(approval)
-	if err != nil {
-		return err
-	}
-	providers.LogApprovals(definitions)
-	archive, err := archiveHistory(command)
-	if err != nil {
-		return err
-	}
-	return session.Serve(ctx, os.Stdin, os.Stdout, definitions, command.String("backend"), store, session.Options{KeepBackendsWarm: command.Bool("keep-backends-warm"), Archive: archive})
 }
 
 func archiveHistory(command *cli.Command) (bool, error) {
@@ -139,7 +111,7 @@ func compatibleArgs(args []string) []string {
 			result[i] = "-" + result[i]
 		}
 		switch name {
-		case "-backend", "-state-dir", "-approval", "--backend", "--state-dir", "--approval":
+		case "-backend", "-state-dir", "-approval", "--backend", "--state-dir", "--approval", "--hide-tools":
 			if !hasValue {
 				i++
 			}

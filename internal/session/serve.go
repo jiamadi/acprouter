@@ -55,9 +55,12 @@ func (r *router) shutdown() {
 }
 
 type Options struct {
+	Review           bool
 	KeepBackendsWarm bool
 	Archive          bool
-	ModelCatalog     func(string) json.RawMessage
+	// HideTools lists ACP tool kinds whose tool calls are not shown to the client.
+	HideTools    []string
+	ModelCatalog func(string) json.RawMessage
 }
 
 // Serve runs one ACP client connection and owns its live session attachments.

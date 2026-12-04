@@ -19,6 +19,10 @@ func TestRouterACP(t *testing.T) {
 		os.Exit(0)
 	}
 	cwd := t.TempDir()
+	alias := filepath.Join(t.TempDir(), "workspace-alias")
+	if err := os.Symlink(cwd, alias); err != nil {
+		t.Fatal(err)
+	}
 	root := filepath.Join(cwd, ".claude", "skills", "review")
 	if err := os.MkdirAll(root, 0700); err != nil {
 		t.Fatal(err)
@@ -131,7 +135,15 @@ func TestRouterACP(t *testing.T) {
 			t.Fatalf("cancel result %s, error %+v", reply, rpcErr)
 		}
 		call("session/close", map[string]string{"sessionId": id})
-		restored := call("session/load", map[string]any{"sessionId": id, "cwd": cwd, "mcpServers": []any{}})
+		listed := call("session/list", map[string]string{"cwd": alias})
+		if !strings.Contains(string(listed["sessions"]), id) {
+			t.Fatalf("session missing when listing through workspace alias: %s", listed["sessions"])
+		}
+		_, loadErr := client.Call(ctx, "session/load", acp.Raw(map[string]string{"sessionId": id, "cwd": filepath.Dir(alias)}))
+		if loadErr == nil || loadErr.Code != -32602 {
+			t.Fatalf("load through a different workspace returned error %v", loadErr)
+		}
+		restored := call("session/load", map[string]any{"sessionId": id, "cwd": alias, "mcpServers": []any{}})
 		configs := acp.Decode[[]acp.Object](restored["configOptions"])
 		if len(configs) != 2 || acp.Decode[string](configs[1]["currentValue"]) != backend.ID+"/"+backend.ID+"-model" {
 			t.Fatalf("load returned wrong backend: %s", restored["configOptions"])

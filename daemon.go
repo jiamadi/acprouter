@@ -46,7 +46,11 @@ func serveDaemon(ctx context.Context, command *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	return daemon.ServeBackends(ctx, socketPath(command, store), store, root.String("backend"), command.String("prewarm"), approval, archive)
+	hidden, err := session.ParseToolKinds(root.String("hide-tools"))
+	if err != nil {
+		return err
+	}
+	return daemon.ServeBackends(ctx, socketPath(command, store), store, root.String("backend"), command.String("prewarm"), approval, session.Options{Review: command.Bool("review"), Archive: archive, HideTools: hidden})
 }
 
 func connectDaemon(ctx context.Context, command *cli.Command) error {

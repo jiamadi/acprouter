@@ -102,7 +102,12 @@ func (s *session) indexReplay(messages []acp.Message) ([]acp.Object, map[int][]a
 }
 
 func (s *session) appendHistory(events []acp.Object) {
+	// Stored events stay complete; only what is replayed to the client is filtered.
+	hide := newToolFilter(s.router.options.HideTools)
 	for _, event := range events {
+		if hide.dropUpdate(event) {
+			continue
+		}
 		s.historyReplay = append(s.historyReplay, acp.Message{Method: "session/update", Params: acp.Raw(acp.Object{
 			"sessionId": acp.Raw(s.id), "update": acp.Raw(event),
 		})})

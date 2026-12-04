@@ -6,20 +6,25 @@ import (
 	"errors"
 	"io"
 	"log"
+	"maps"
 	"os"
 	"sync"
 
 	"github.com/jiamadi/acpcli/internal/acp"
 	"github.com/jiamadi/acpcli/internal/backend"
+	"github.com/jiamadi/acpcli/internal/review"
 )
 
 type connection struct {
-	spec     *backend.Definition
-	peer     *acp.Peer
-	close    func()
-	ctx      context.Context
-	done     chan struct{}
-	nativeID string
+	review    *review.Workspace
+	reviewUse sync.RWMutex
+	spec      *backend.Definition
+	peer      *acp.Peer
+	close     func()
+	ctx       context.Context
+	done      chan struct{}
+	nativeID  string
+	tools     *toolFilter // guarded by mu
 
 	mu             sync.Mutex
 	active         bool
@@ -56,23 +61,49 @@ func (s *session) connect(spec *backend.Definition, init acp.Object, resumeID st
 }
 
 func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeID string, suppressReplay bool) (*connection, acp.Object, *acp.Error) {
-	process, err := backend.Start(s.router.ctx, acp.Decode[string](s.params["cwd"]), spec)
+	cwd := acp.Decode[string](s.params["cwd"])
+	params := s.params
+	var workspace *review.Workspace
+	if s.router.options.Review {
+		capabilities := acp.Decode[acp.Object](init["clientCapabilities"])
+		fs := acp.Decode[acp.Object](capabilities["fs"])
+		if !acp.Decode[bool](fs["writeTextFile"]) {
+			return nil, nil, acp.Failure(-32603, "review mode requires the client fs.writeTextFile capability")
+		}
+		var err error
+		workspace, err = review.Open(s.router.ctx, cwd)
+		if err != nil {
+			return nil, nil, acp.Failure(-32603, err.Error())
+		}
+		cwd, params = workspace.Mount, workspace.ToBackend(params)
+		init = maps.Clone(init)
+		capabilities["fs"] = acp.Raw(map[string]bool{"readTextFile": true, "writeTextFile": true})
+		capabilities["terminal"] = acp.Raw(false)
+		init["clientCapabilities"] = acp.Raw(capabilities)
+	}
+	process, err := backend.Start(s.router.ctx, cwd, spec)
 	if err != nil {
+		closeReview(workspace)
 		log.Printf("backend launch failed session=%s target=%s error=%q", s.id, spec.ID, err.Error())
 		return nil, nil, acp.Failure(-32603, spec.Name+": "+err.Error())
 	}
-	b := &connection{spec: spec, peer: process.Peer, ctx: process.Context, close: process.Close, done: make(chan struct{}), suppressReplay: suppressReplay}
+	b := &connection{tools: newToolFilter(s.router.options.HideTools), review: workspace, spec: spec, peer: process.Peer, ctx: process.Context, close: process.Close, done: make(chan struct{}), suppressReplay: suppressReplay}
 	s.router.processes.Add(1)
 	go func() {
 		defer s.router.processes.Done()
 		defer close(b.done)
+		defer func() {
+			b.reviewUse.Lock()
+			defer b.reviewUse.Unlock()
+			closeReview(workspace)
+		}()
 		if err := process.Serve(func(msg acp.Message) { s.fromBackend(b, msg) }); err != nil && s.router.ctx.Err() == nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrClosed) {
 				log.Printf("%s: %v", spec.Name, err)
 			}
 		}
 	}()
-	result, nativeID, rpcErr := process.OpenSession(init, s.params, resumeID, func() {
+	result, nativeID, rpcErr := process.OpenSession(init, params, resumeID, func() {
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.nativeID = resumeID
@@ -128,4 +159,12 @@ func (b *connection) takeReplay() []acp.Message {
 	replay := b.replay
 	b.replay = nil
 	return replay
+}
+
+func closeReview(w *review.Workspace) {
+	if w != nil {
+		if err := w.Close(); err != nil {
+			log.Printf("review workspace cleanup: %v", err)
+		}
+	}
 }

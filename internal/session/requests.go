@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"log"
+	"maps"
 	"time"
 
 	"github.com/jiamadi/acpcli/internal/acp"
@@ -15,7 +16,7 @@ func (s *session) request(method string, params, init acp.Object) (response json
 		s.releaseSessionRecord()
 		return acp.Raw(acp.Object{}), nil, false
 	}
-	if s.releaseRecord == nil && s.router.store != "" {
+	if !s.isAttached() {
 		return nil, acp.Failure(-32602, "load the session successfully before changing it"), false
 	}
 	if method == "session/replace_backend" {
@@ -41,7 +42,7 @@ func (s *session) request(method string, params, init acp.Object) (response json
 			log.Printf("backend switch rejected session=%s reason=unknown_backend", s.id)
 			return nil, acp.Failure(-32602, "unknown backend"), false
 		}
-		if s.started {
+		if s.isStarted() {
 			log.Printf("backend switch rejected session=%s target=%s reason=session_backend_locked", s.id, spec.ID)
 			return nil, acp.Failure(-32602, "backend is locked after the first prompt or session restore; start a new thread to switch"), false
 		}
@@ -82,8 +83,11 @@ func (s *session) request(method string, params, init acp.Object) (response json
 			return nil, acp.Failure(-32603, "backend returned no configuration"), false
 		}
 		b.mu.Lock()
-		result["configOptions"] = s.snapshotConfig(b, result["configOptions"])
+		snapshot := s.snapshotConfig(b, result["configOptions"])
+		result["configOptions"] = snapshot
+		modelOpts := maps.Clone(b.modelOptions)
 		b.mu.Unlock()
+		s.syncActiveConfig(b.spec.ID, snapshot, modelOpts)
 		response = acp.Raw(result)
 	}
 	return response, err, false

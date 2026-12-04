@@ -46,11 +46,14 @@ func (s *session) activateBackend(next *connection) {
 			s.warm = make(map[string]*connection)
 		}
 		s.warm[next.spec.ID] = next
-		next.mu.Lock()
-		next.parked = false
-		next.mu.Unlock()
 	}
+	next.mu.Lock()
+	next.parked = false
+	snapshot := next.configSnapshot
+	modelOpts := maps.Clone(next.modelOptions)
+	next.mu.Unlock()
 	s.backend = next
+	s.syncActiveConfig(next.spec.ID, snapshot, modelOpts)
 }
 
 func (s *session) saveBinding(spec *backend.Definition, nativeID string) *acp.Error {

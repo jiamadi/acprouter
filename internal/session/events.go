@@ -2,6 +2,8 @@ package session
 
 import (
 	"encoding/json"
+	"maps"
+	"strings"
 
 	"github.com/jiamadi/acpcli/internal/acp"
 )
@@ -24,11 +26,48 @@ func (s *session) fromBackend(b *connection, msg acp.Message) {
 					msg.Params = acp.Raw(params)
 				}
 			}
+			if b.review != nil {
+				switch {
+				case msg.Method == "fs/write_text_file" || msg.Method == "fs/read_text_file":
+					s.turn.mu.Lock()
+					if !s.turn.reviewOpen || s.turn.backend != b {
+						s.turn.mu.Unlock()
+						b.peer.Reply(msg.ID, nil, acp.Failure(-32603, "review file callbacks require an active prompt"))
+						return
+					}
+					result, err := b.review.FileRequest(msg.Method, params)
+					s.turn.mu.Unlock()
+					if err != nil {
+						b.peer.Reply(msg.ID, nil, acp.Failure(-32603, err.Error()))
+					} else {
+						b.peer.Reply(msg.ID, acp.Raw(result), nil)
+					}
+					return
+				case strings.HasPrefix(msg.Method, "terminal/"):
+					b.peer.Reply(msg.ID, nil, acp.Failure(-32601, "client terminals are disabled for review workspaces"))
+					return
+				default:
+					msg.Params = acp.Raw(b.review.ToClient(params))
+				}
+			}
 			if b.spec.Approval.Auto && msg.Method == "session/request_permission" {
 				if result, ok := acp.AutoApproveResult(msg.Params); ok {
 					b.peer.Reply(msg.ID, result, nil)
 					return
 				}
+			}
+			if msg.Method == "session/request_permission" {
+				// A hidden tool call that still needs the user gets its card back
+				// first, so the prompt is not detached from what it asks about.
+				id := acp.Decode[string](acp.Decode[acp.Object](acp.Decode[acp.Object](msg.Params)["toolCall"])["toolCallId"])
+				b.mu.Lock()
+				initial, revealed := b.tools.reveal(id)
+				if revealed {
+					_ = s.router.front.Send(acp.Message{Method: "session/update", Params: acp.Raw(acp.Object{
+						"sessionId": acp.Raw(s.id), "update": acp.Raw(initial),
+					})})
+				}
+				b.mu.Unlock()
 			}
 			result, err := s.router.front.Call(b.ctx, msg.Method, msg.Params)
 			b.peer.Reply(msg.ID, result, err)
@@ -62,11 +101,17 @@ func (s *session) fromBackend(b *connection, msg acp.Message) {
 			s.turn.captureEvent(b, event)
 		}
 	}
+	if b.tools.dropMessage(msg) {
+		return
+	}
 	_ = s.router.front.Send(msg)
 }
 
 func (s *session) update(b *connection, msg acp.Message) acp.Message {
 	params := acp.Decode[acp.Object](msg.Params)
+	if b.review != nil {
+		params = b.review.ToClient(params)
+	}
 	if acp.Decode[string](params["sessionId"]) == b.nativeID {
 		params["sessionId"] = acp.Raw(s.id)
 	}
@@ -87,6 +132,9 @@ func (s *session) update(b *connection, msg acp.Message) acp.Message {
 			prefixModel(update, "currentModelId", b.spec.ID)
 		case "config_option_update":
 			update["configOptions"] = s.snapshotConfig(b, update["configOptions"])
+			if b.active {
+				s.syncActiveConfig(b.spec.ID, b.configSnapshot, maps.Clone(b.modelOptions))
+			}
 		}
 		params["update"] = acp.Raw(update)
 	}
@@ -98,7 +146,7 @@ func (s *session) update(b *connection, msg acp.Message) acp.Message {
 
 // Send the result before initial updates, while allowing a request that arrives
 // immediately after the result to acquire the session lock.
-func (s *session) reply(id, result json.RawMessage, err *acp.Error, publish bool) {
+func (s *session) reply(id, result json.RawMessage, err *acp.Error, publish bool, extra ...acp.Message) {
 	replay := s.historyReplay
 	var updates []acp.Message
 	s.historyReplay = nil
@@ -112,7 +160,10 @@ func (s *session) reply(id, result json.RawMessage, err *acp.Error, publish bool
 			defer b.mu.Unlock()
 			b.active = true
 			for _, msg := range b.queued {
-				updates = append(updates, s.update(b, msg))
+				msg = s.update(b, msg)
+				if !b.tools.dropMessage(msg) {
+					updates = append(updates, msg)
+				}
 			}
 			b.queued = nil
 		}
@@ -121,6 +172,7 @@ func (s *session) reply(id, result json.RawMessage, err *acp.Error, publish bool
 			"update":    map[string]any{"sessionUpdate": "available_commands_update", "availableCommands": s.commandList(b)},
 		})})
 	}
+	updates = append(updates, extra...)
 
 	messages := append(replay, acp.ReplyMessage(id, result, err))
 	messages = append(messages, updates...)

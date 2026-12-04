@@ -3,6 +3,7 @@ package session
 import (
 	"encoding/json"
 	"log"
+	"maps"
 	"strings"
 
 	"github.com/jiamadi/acpcli/internal/acp"
@@ -137,8 +138,12 @@ func (s *session) setUnifiedModel(id string, init acp.Object, replace bool) (jso
 			return nil, acp.Failure(-32603, "backend returned no model configuration"), false
 		}
 		b.mu.Lock()
-		s.snapshotConfig(b, native)
+		snapshot := s.snapshotConfig(b, native)
+		modelOpts := maps.Clone(b.modelOptions)
 		b.mu.Unlock()
+		if !switching {
+			s.syncActiveConfig(b.spec.ID, snapshot, modelOpts)
+		}
 	}
 	if switching {
 		if err := s.saveBinding(spec, b.nativeID); err != nil {

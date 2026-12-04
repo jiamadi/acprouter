@@ -13,13 +13,19 @@ import (
 
 	"github.com/jiamadi/acpcli/internal/pool"
 	"github.com/jiamadi/acpcli/internal/providers"
+	"github.com/jiamadi/acpcli/internal/review"
 	"github.com/jiamadi/acpcli/internal/session"
 )
 
 // ServeBackends assembles every configured backend behind one shared ACP
 // service: one pooled process per backend, optional prewarming, and a
 // session router per client connection.
-func ServeBackends(ctx context.Context, socket string, store session.Store, defaultBackend, prewarm, approval string, archive bool) error {
+func ServeBackends(ctx context.Context, socket string, store session.Store, defaultBackend, prewarm, approval string, options session.Options) error {
+	if options.Review {
+		if err := review.Check(); err != nil {
+			return err
+		}
+	}
 	definitions, err := providers.Configured(approval)
 	if err != nil {
 		return err
@@ -40,18 +46,22 @@ func ServeBackends(ctx context.Context, socket string, store session.Store, defa
 	for i, definition := range definitions {
 		instance := pool.New(poolCtx, definition, base)
 		shared[definition.ID] = instance
-		definitions[i] = instance.Definition()
+		// Review tools must inherit the overlay as their process cwd.
+		if !options.Review {
+			definitions[i] = instance.Definition()
+		}
+	}
+	options.KeepBackendsWarm = true
+	options.ModelCatalog = func(id string) json.RawMessage {
+		if instance := shared[id]; instance != nil {
+			return instance.Catalog()
+		}
+		return nil
 	}
 	return Serve(ctx, socket, func() error {
 		return prewarmBackends(ctx, shared, prewarm)
 	}, func(ctx context.Context, conn io.ReadWriter) error {
-		return session.Serve(ctx, conn, conn, definitions, defaultBackend, store,
-			session.Options{KeepBackendsWarm: true, Archive: archive, ModelCatalog: func(id string) json.RawMessage {
-				if instance := shared[id]; instance != nil {
-					return instance.Catalog()
-				}
-				return nil
-			}})
+		return session.Serve(ctx, conn, conn, definitions, defaultBackend, store, options)
 	})
 }
 

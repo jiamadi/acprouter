@@ -3,7 +3,9 @@ package session
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"log"
+	"os"
 	"path/filepath"
 	"sync"
 
@@ -21,6 +23,13 @@ type session struct {
 	backend *connection
 	warm    map[string]*connection
 	started bool
+
+	stateMu       sync.Mutex
+	busy          bool
+	activeBackend string
+	baseConfig    json.RawMessage
+	modelOpts     map[string]bool
+	pending       []pendingOption
 
 	turn promptTurn
 	handoffState
@@ -50,6 +59,7 @@ func (r *router) newSession(msg acp.Message, params acp.Object) {
 	s.releaseRecord = release
 	r.sessions[s.id] = s
 	s.op.Lock()
+	s.beginOp()
 	init := r.init
 	r.async(func() {
 		s.skills = skill.Load(cwd)
@@ -66,11 +76,27 @@ func (r *router) newSession(msg acp.Message, params acp.Object) {
 				}
 			}
 		}
+		if err != nil && r.options.Review {
+			s.releaseSessionRecord()
+			_, _ = s.finishPending(init, false)
+			s.reply(msg.ID, nil, err, false)
+			return
+		}
 		if err != nil {
 			log.Printf("%s: %s", r.defaultBackend.Name, err.Message)
-			result = acp.Object{"sessionId": acp.Raw(s.id), "configOptions": acp.Raw(s.options(r.defaultBackend, nil))}
+			fallback := acp.Raw(s.options(r.defaultBackend, nil))
+			s.syncActiveConfig(r.defaultBackend.ID, fallback, nil)
+			result = acp.Object{"sessionId": acp.Raw(s.id), "configOptions": fallback}
 		}
-		s.reply(msg.ID, acp.Raw(result), nil, true)
+		_, updates := s.finishPending(init, true)
+		if s.backend != nil {
+			s.backend.mu.Lock()
+			if len(s.backend.configSnapshot) != 0 {
+				result["configOptions"] = s.backend.configSnapshot
+			}
+			s.backend.mu.Unlock()
+		}
+		s.reply(msg.ID, acp.Raw(result), nil, true, updates...)
 	})
 }
 
@@ -83,21 +109,44 @@ func (r *router) listSessions(msg acp.Message, params acp.Object) {
 	items := []map[string]string{}
 	cwd := acp.Decode[string](params["cwd"])
 	for _, record := range records {
-		if cwd == "" || filepath.Clean(cwd) == record.CWD {
+		if cwd == "" || sameWorkspace(cwd, record.CWD) {
 			items = append(items, map[string]string{"sessionId": record.ID, "cwd": record.CWD})
 		}
 	}
 	r.front.Reply(msg.ID, acp.Raw(map[string]any{"sessions": items}), nil)
 }
 
+func sameWorkspace(requested, stored string) bool {
+	if !filepath.IsAbs(requested) {
+		return false
+	}
+	if filepath.Clean(requested) == stored {
+		return true
+	}
+	requestedInfo, err := os.Stat(requested)
+	if err != nil || !requestedInfo.IsDir() {
+		return false
+	}
+	storedInfo, err := os.Stat(stored)
+	return err == nil && os.SameFile(requestedInfo, storedInfo)
+}
+
 func (r *router) loadSession(msg acp.Message, params acp.Object) {
+	if r.store == "" {
+		r.front.Reply(msg.ID, nil, acp.Failure(-32601, "session/load is unavailable without a session registry"))
+		return
+	}
+	if r.init == nil {
+		r.front.Reply(msg.ID, nil, acp.Failure(-32602, "initialize before calling session/load"))
+		return
+	}
 	id := acp.Decode[string](params["sessionId"])
 	if existing := r.sessions[id]; existing != nil {
 		if !existing.op.TryLock() {
 			r.front.Reply(msg.ID, nil, acp.Failure(-32603, "session is busy"))
 			return
 		}
-		active := existing.releaseRecord != nil
+		active := existing.hasReleaseRecord()
 		if !active {
 			existing.closeBackends()
 		}
@@ -119,9 +168,14 @@ func (r *router) loadSession(msg acp.Message, params acp.Object) {
 		return
 	}
 	spec := r.find(record.Backend)
-	if r.init == nil || spec == nil || filepath.Clean(acp.Decode[string](params["cwd"])) != record.CWD {
+	if spec == nil {
 		release()
-		r.front.Reply(msg.ID, nil, acp.Failure(-32602, "load requires initialization, the original workspace and its backend"))
+		r.front.Reply(msg.ID, nil, acp.Failure(-32602, "session backend is not configured: "+record.Backend))
+		return
+	}
+	if !sameWorkspace(acp.Decode[string](params["cwd"]), record.CWD) {
+		release()
+		r.front.Reply(msg.ID, nil, acp.Failure(-32602, "session/load requires the original workspace: "+record.CWD))
 		return
 	}
 	delete(params, "sessionId")
@@ -130,6 +184,7 @@ func (r *router) loadSession(msg acp.Message, params acp.Object) {
 		s.handoffState = *record.Handoff
 	}
 	s.op.Lock()
+	s.beginOp()
 	r.sessions[id] = s
 	init := r.init
 	r.async(func() {
@@ -139,20 +194,36 @@ func (r *router) loadSession(msg acp.Message, params acp.Object) {
 			s.historyReplay = nil
 			rpcErr = s.restoreHistory(nil, init, record.Backend, record.NativeID)
 			if rpcErr == nil {
-				result = acp.Object{"configOptions": acp.Raw(s.options(spec, nil))}
+				fallback := acp.Raw(s.options(spec, nil))
+				s.syncActiveConfig(spec.ID, fallback, nil)
+				result = acp.Object{"configOptions": fallback}
 			}
 		}
 		delete(result, "sessionId")
+		var updates []acp.Message
 		if rpcErr != nil {
 			s.releaseSessionRecord()
+			_, _ = s.finishPending(init, false)
+		} else {
+			_, updates = s.finishPending(init, true)
+			if s.backend != nil {
+				s.backend.mu.Lock()
+				if len(s.backend.configSnapshot) != 0 {
+					result["configOptions"] = s.backend.configSnapshot
+				}
+				s.backend.mu.Unlock()
+			}
 		}
-		s.reply(msg.ID, acp.Raw(result), rpcErr, rpcErr == nil)
+		s.reply(msg.ID, acp.Raw(result), rpcErr, rpcErr == nil, updates...)
 	})
 }
 
 func (s *session) releaseSessionRecord() {
-	if s.releaseRecord != nil {
-		s.releaseRecord()
-		s.releaseRecord = nil
+	s.stateMu.Lock()
+	release := s.releaseRecord
+	s.releaseRecord = nil
+	s.stateMu.Unlock()
+	if release != nil {
+		release()
 	}
 }

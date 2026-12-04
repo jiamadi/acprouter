@@ -69,12 +69,17 @@ func (r *router) handle(msg acp.Message) {
 			return
 		}
 		if !s.op.TryLock() {
-			if switchBackend {
-				log.Printf("backend switch rejected session=%s reason=session_busy", s.id)
+			if isOptionMethod(msg.Method) {
+				if s.tryDeferOption(msg.ID, msg.Method, params) {
+					return
+				}
+				s.op.Lock()
+			} else {
+				r.front.Reply(msg.ID, nil, acp.Failure(-32603, "session is busy"))
+				return
 			}
-			r.front.Reply(msg.ID, nil, acp.Failure(-32603, "session is busy"))
-			return
 		}
+		s.beginOp()
 		if msg.Method == "session/close" {
 			delete(r.sessions, s.id)
 		}
@@ -87,7 +92,9 @@ func (r *router) handle(msg acp.Message) {
 			if msg.Method == "session/prompt" {
 				s.turn.finish()
 			}
-			s.reply(msg.ID, result, err, publish)
+			extraPublish, updates := s.finishPending(init, msg.Method != "session/close")
+			publish = publish || extraPublish
+			s.reply(msg.ID, result, err, publish, updates...)
 		})
 	}
 }
