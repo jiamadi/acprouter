@@ -201,9 +201,6 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 		current == nil && info.Mode().Perm()&0111 != 0 {
 		return errors.New("permission changes stay in the isolated workspace")
 	}
-	if !same(t.real[rel], current) {
-		return errors.New("workspace file changed during the prompt; overlay copy kept")
-	}
 	if current != nil {
 		original, err := readFile(filepath.Join(w.source, rel))
 		if err != nil {
@@ -213,6 +210,19 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 			w.refresh[rel] = true
 			return nil
 		}
+	}
+	if !same(t.real[rel], current) {
+		if !apply {
+			return nil
+		}
+		// Use the current workspace as the preimage for an explicit review.
+		// Never send a conflicting edit through fs/write_text_file.
+		baseline := &Turn{real: map[string]fs.FileInfo{rel: current}}
+		patch, err := w.exportPatch(baseline, nil, []string{rel})
+		if err != nil {
+			return fmt.Errorf("workspace file changed during the prompt; overlay copy kept; could not export conflict patch: %w", err)
+		}
+		return fmt.Errorf("workspace file changed during the prompt; review the conflict patch at %s before applying it", patch)
 	}
 	if apply {
 		if err := write(path, string(data)); err != nil {

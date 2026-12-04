@@ -158,3 +158,57 @@ func TestFinishSkipsBinaryWithDifferentPermissions(t *testing.T) {
 		t.Fatalf("writeback paths = %v, want only main.go", writes)
 	}
 }
+
+func TestFinishHandlesConcurrentTextWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name, saved string
+	}{
+		{name: "same content", saved: "agent edit\n"},
+		{name: "different content", saved: "editor edit\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			real, overlay, patches := t.TempDir(), t.TempDir(), t.TempDir()
+			t.Setenv("TMPDIR", patches)
+			w := &Workspace{Real: real, source: real, Mount: overlay, upper: overlay, refresh: make(map[string]bool)}
+			write := func(path, text string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(text), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(real, "main.go")
+			write(path, "before\n")
+			turn, err := w.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			write(filepath.Join(overlay, "main.go"), "agent edit\n")
+			replacement := filepath.Join(real, "replacement")
+			write(replacement, tc.saved)
+			if err := os.Rename(replacement, path); err != nil {
+				t.Fatal(err)
+			}
+			err = w.Finish(turn, true, func(path, content string) error {
+				t.Fatalf("unexpected writeback for %s", path)
+				return nil
+			})
+			if tc.saved == "agent edit\n" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			files, globErr := filepath.Glob(filepath.Join(patches, "*.patch"))
+			if globErr != nil || err == nil || len(files) != 1 || !strings.Contains(err.Error(), files[0]) {
+				t.Fatalf("expected a conflict patch, got %v, %v, %v", err, files, globErr)
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != tc.saved {
+				t.Fatalf("concurrent edit changed: %q, %v", data, err)
+			}
+			if data, err := os.ReadFile(files[0]); err != nil ||
+				!strings.Contains(string(data), "-editor edit\n+agent edit\n") {
+				t.Fatalf("patch must show both versions: %q, %v", data, err)
+			}
+		})
+	}
+}
