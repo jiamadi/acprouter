@@ -119,6 +119,7 @@ FUSE（Filesystem in Userspace，用户空间文件系统）用于让 Agent 在 
 | [Codex](https://pkg.go.dev/github.com/afrase/codex-acp-go) | `codex` | 内嵌 Go ACP 适配器启动 `codex app-server` | `ACPCLI_CODEX_COMMAND` |
 | [Cursor](https://cursor.com/docs/cli/acp) | `cursor` | `agent acp` | `ACPCLI_CURSOR_COMMAND` |
 | [Antigravity](https://antigravity.google/docs/cli/acp/) | `antigravity` | `agy acp` | `ACPCLI_ANTIGRAVITY_COMMAND` |
+| [WorkBuddy Code](https://www.codebuddy.cn/docs/cli/acp) | `workbuddy` | `codebuddy --acp` | `ACPCLI_WORKBUDDY_COMMAND` |
 
 省略 `--backend` 时默认使用 Claude Code。各后端沿用自己的凭据。请先按对应 CLI 或 ACP 适配器的文档完成登录。
 

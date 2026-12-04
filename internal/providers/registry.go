@@ -11,12 +11,13 @@ import (
 	"github.com/jiamadi/acpcli/internal/providers/claude"
 	"github.com/jiamadi/acpcli/internal/providers/codex"
 	"github.com/jiamadi/acpcli/internal/providers/cursor"
+	"github.com/jiamadi/acpcli/internal/providers/workbuddy"
 )
 
 // Configured loads provider commands and applies approval.
 // An empty approval spec selects full (全部授权) for every backend.
 func Configured(approval string) ([]backend.Definition, error) {
-	list := []backend.Definition{claude.Definition(), codex.Definition(), cursor.Definition(), antigravity.Definition()}
+	list := []backend.Definition{claude.Definition(), codex.Definition(), cursor.Definition(), antigravity.Definition(), workbuddy.Definition()}
 
 	explicit := map[string]bool{}
 	for i := range list {
