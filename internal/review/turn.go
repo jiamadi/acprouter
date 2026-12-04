@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"sync"
 	"unicode/utf8"
 )
@@ -131,17 +130,24 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 		}
 	}
 	slices.Sort(changes)
-	// A lower-layer deletion can be the source of a rename. Avoid applying
-	// only the destination, since ACP has no matching delete operation.
-	for _, rel := range changes {
-		if strings.HasPrefix(filepath.Base(rel), ".wh.") || upper[rel].Mode()&fs.ModeCharDevice != 0 {
-			return fmt.Errorf("overlay contains a deletion or rename (%s); changes remain in the isolated workspace", rel)
-		}
-	}
 	replayMu.Lock()
 	defer replayMu.Unlock()
+	deletions, writes, err := w.splitChanges(t, upper, changes)
+	if err != nil {
+		return err
+	}
+	if len(deletions) != 0 {
+		if !apply {
+			return nil
+		}
+		path, err := w.exportPatch(t, deletions, writes)
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("deletion or rename requires manual review; review the full patch at %s and apply it with git apply from the workspace root", path)
+	}
 	var failures []error
-	for _, rel := range changes {
+	for _, rel := range writes {
 		if err := w.replay(t, rel, apply, write); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", rel, err))
 		}

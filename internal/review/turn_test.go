@@ -1,10 +1,123 @@
 package review
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestFinishExportsMoveAndEditsAsOnePatch(t *testing.T) {
+	t.Run("whiteout", func(t *testing.T) { testExportMove(t, false) })
+	t.Run("FUSE", func(t *testing.T) {
+		if err := Check(); err != nil {
+			t.Skipf("fuse-overlayfs unavailable: %v", err)
+		}
+		testExportMove(t, true)
+	})
+}
+
+func testExportMove(t *testing.T, fuse bool) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required to verify the exported patch")
+	}
+	real, overlay, patches := t.TempDir(), t.TempDir(), t.TempDir()
+	t.Setenv("TMPDIR", patches)
+	w := &Workspace{Real: real, source: real, Mount: overlay, upper: overlay}
+	write := func(root, name, content string) {
+		t.Helper()
+		path := filepath.Join(root, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(real, "daemon.go", "package main\n")
+	write(real, "README.md", "before")
+	write(real, "empty", "")
+	if fuse {
+		var err error
+		w, err = Open(context.Background(), real)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if err := w.Close(); err != nil {
+				t.Error(err)
+			}
+		})
+		overlay = w.Mount
+	}
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	target := "cmd/路由 daemon/daemon.go"
+	if fuse {
+		if err := os.MkdirAll(filepath.Join(overlay, filepath.Dir(target)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(filepath.Join(overlay, "daemon.go"), filepath.Join(overlay, target)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(overlay, "empty")); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		write(overlay, ".wh.daemon.go", "")
+		write(overlay, ".wh.empty", "")
+		write(overlay, target, "package main\n")
+	}
+	write(overlay, "README.md", "after")
+	write(overlay, "new empty", "")
+	callback := func(path, content string) error {
+		t.Fatalf("unexpected writeback for %s", path)
+		return nil
+	}
+	if err := w.Finish(turn, false, callback); err != nil {
+		t.Fatal(err)
+	}
+	pattern := filepath.Join(patches, "*.patch")
+	if entries, err := filepath.Glob(pattern); err != nil || len(entries) != 0 {
+		t.Fatalf("cancelled turn exported a patch: %v, %v", entries, err)
+	}
+	err = w.Finish(turn, true, callback)
+	paths, globErr := filepath.Glob(pattern)
+	if globErr != nil || err == nil || len(paths) != 1 || !strings.Contains(err.Error(), paths[0]) {
+		t.Fatalf("expected patch path in writeback result, got %v (files %v, glob error %v)", err, paths, globErr)
+	}
+	if _, err := os.Stat(filepath.Join(real, "daemon.go")); err != nil {
+		t.Fatalf("source changed before review: %v", err)
+	}
+	apply := func(args ...string) ([]byte, error) {
+		cmd := exec.Command("git", append([]string{"apply"}, append(args, paths[0])...)...)
+		cmd.Dir = real
+		return cmd.CombinedOutput()
+	}
+	write(real, "README.md", "concurrent change")
+	if out, err := apply("--check"); err == nil {
+		t.Fatalf("patch accepted a changed preimage: %s", out)
+	}
+	write(real, "README.md", "before")
+	if out, err := apply(); err != nil {
+		t.Fatalf("git apply: %v\n%s", err, out)
+	}
+	for path, want := range map[string]string{target: "package main\n", "README.md": "after", "new empty": ""} {
+		if data, err := os.ReadFile(filepath.Join(real, path)); err != nil || string(data) != want {
+			t.Fatalf("%s: got %q, %v; want %q", path, data, err, want)
+		}
+	}
+	for _, path := range []string{"daemon.go", "empty"} {
+		if _, err := os.Stat(filepath.Join(real, path)); !os.IsNotExist(err) {
+			t.Fatalf("%s should have been removed: %v", path, err)
+		}
+	}
+}
 
 func TestFinishSkipsBinaryWithDifferentPermissions(t *testing.T) {
 	real, overlay := t.TempDir(), t.TempDir()

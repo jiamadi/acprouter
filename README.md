@@ -103,7 +103,7 @@ FUSE（Filesystem in Userspace，用户空间文件系统）用于让 Agent 在 
 
 在 Zed 中把 `args` 改为 `["--backend", "cursor", "connect", "--review"]`。Zed 通过 ACP 声明 `fs.writeTextFile`。后端成功完成一轮后，路由器提取本轮的普通 UTF-8 文本修改，通过当前连接向 Zed 发出 `fs/write_text_file`。Zed 在 **Review Changes** 中展示修改。切换后端时，每条后端会话使用自己的挂载，回写只读取执行本轮的挂载。关闭会话会清理挂载，重开历史会话会创建新挂载。
 
-回写支持单个不超过 8 MiB 的普通 UTF-8 文本文件。删除或重命名会暂停本轮回写。权限位、二进制和符号链接的改动不回写。FUSE overlay 隔离工作区内经挂载目录进行的写入，Agent 访问绝对路径、工作区外路径或运行命令仍受后端权限策略控制。
+回写支持单个不超过 8 MiB 的普通 UTF-8 文本文件。涉及普通文本文件删除或重命名时，路由器将本轮文本改动一起导出为补丁，回合结果会给出补丁路径。可在真实工作区用 `git apply --stat <补丁路径>` 查看范围，用 `git apply --check <补丁路径>` 检查冲突，审核后用 `git apply <补丁路径>` 应用。补丁保存在 daemon 所在机器的临时目录，关闭会话后仍可使用。权限位、二进制和符号链接的改动不回写。FUSE overlay 隔离工作区内经挂载目录进行的写入，Agent 访问绝对路径、工作区外路径或运行命令仍受后端权限策略控制。
 
 试用时先停止同一 socket 上运行的旧 daemon，再用上面的命令启动。重新连接 Zed，在新线程里让 Agent 新建或编辑一个小文本文件。等回合结束后，在 **Review Changes** 查看改动。如果启动失败，用 `ls -l /dev/fuse` 和 `command -v fuse-overlayfs fusermount3` 确认 daemon 所在机器的设备和工具可用。如果对话正常但面板没有改动，查看 Zed 的 ACP 日志，确认 `initialize` 声明了 `fs.writeTextFile`，并检查是否收到 `fs/write_text_file`。
 
