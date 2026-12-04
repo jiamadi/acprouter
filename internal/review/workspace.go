@@ -2,6 +2,8 @@ package review
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -19,6 +21,7 @@ type Workspace struct {
 	dir, upper  string
 	source      string
 	unmount     string
+	lock        *os.File
 	process     *exec.Cmd
 	done        chan struct{}
 	reapErr     error
@@ -44,6 +47,17 @@ func Check() error {
 }
 
 func Open(ctx context.Context, cwd string) (*Workspace, error) {
+	return openWorkspace(ctx, cwd, "")
+}
+
+// OpenKeyed mounts an isolated workspace at a deterministic path for key when
+// no live workspace currently holds that key, falling back to a unique temp
+// directory otherwise.
+func OpenKeyed(ctx context.Context, cwd, key string) (*Workspace, error) {
+	return openWorkspace(ctx, cwd, key)
+}
+
+func openWorkspace(ctx context.Context, cwd, key string) (*Workspace, error) {
 	real, err := filepath.EvalSymlinks(filepath.Clean(cwd))
 	if err != nil {
 		return nil, err
@@ -55,13 +69,17 @@ func Open(ctx context.Context, cwd string) (*Workspace, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("workspace is not a directory: %s", cwd)
 	}
-	dir, err := os.MkdirTemp("", "acprouter-")
+	unmount, err := exec.LookPath("fusermount3")
+	if err != nil {
+		return nil, err
+	}
+	dir, lockFile, err := prepareMountDir(key, unmount)
 	if err != nil {
 		return nil, err
 	}
 	w := &Workspace{
 		Real: filepath.Clean(cwd), source: real, dir: dir, upper: filepath.Join(dir, "upper"),
-		Mount: filepath.Join(dir, "view", filepath.Base(real)), refresh: make(map[string]bool),
+		Mount: filepath.Join(dir, "view", filepath.Base(real)), unmount: unmount, lock: lockFile, refresh: make(map[string]bool),
 	}
 	ready := false
 	defer func() {
@@ -81,10 +99,6 @@ func Open(ctx context.Context, cwd string) (*Workspace, error) {
 		}
 	}
 	before, err := os.Stat(w.Mount)
-	if err != nil {
-		return nil, err
-	}
-	w.unmount, err = exec.LookPath("fusermount3")
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +135,46 @@ func Open(ctx context.Context, cwd string) (*Workspace, error) {
 	}
 }
 
+func prepareMountDir(key, unmount string) (string, *os.File, error) {
+	if key != "" {
+		base := filepath.Join(os.TempDir(), fmt.Sprintf("acprouter-%d", os.Getuid()))
+		if err := ensureUserDir(base); err == nil {
+			sum := sha256.Sum256([]byte(key))
+			id := hex.EncodeToString(sum[:8])
+			lockFile, ok, lockErr := tryFlock(filepath.Join(base, id+".lock"))
+			if lockErr == nil && ok {
+				dir := filepath.Join(base, id)
+				if err := cleanStaleMountDir(dir, unmount); err != nil {
+					_ = lockFile.Close()
+					return "", nil, err
+				}
+				return dir, lockFile, nil
+			}
+		}
+	}
+	dir, err := os.MkdirTemp("", "acprouter-")
+	return dir, nil, err
+}
+
+func cleanStaleMountDir(dir, unmount string) error {
+	viewDir := filepath.Join(dir, "view")
+	if entries, err := os.ReadDir(viewDir); err == nil {
+		for _, entry := range entries {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = exec.CommandContext(ctx, unmount, "-uz", filepath.Join(viewDir, entry.Name())).Run()
+			cancel()
+		}
+	}
+	return os.RemoveAll(dir)
+}
+
 func (w *Workspace) Close() error {
+	if w.lock != nil {
+		defer func() {
+			_ = w.lock.Close()
+			w.lock = nil
+		}()
+	}
 	if w.process != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()

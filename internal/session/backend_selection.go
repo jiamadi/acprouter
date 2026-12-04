@@ -16,6 +16,9 @@ func (s *session) selectBackend(spec *backend.Definition, init acp.Object) (acp.
 		b = s.backend
 	}
 	if b == nil || b.ctx.Err() != nil {
+		if b != nil {
+			<-b.done
+		}
 		log.Printf("backend starting session=%s target=%s", s.id, spec.ID)
 		return s.connect(spec, init, "")
 	}

@@ -71,8 +71,12 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 		if !acp.Decode[bool](fs["writeTextFile"]) {
 			return nil, nil, acp.Failure(-32603, "review mode requires the client fs.writeTextFile capability")
 		}
+		var key string
+		if s.id != "" {
+			key = s.id + "\x00" + spec.ID
+		}
 		var err error
-		workspace, err = review.Open(s.router.ctx, cwd)
+		workspace, err = review.OpenKeyed(s.router.ctx, cwd, key)
 		if err != nil {
 			return nil, nil, acp.Failure(-32603, err.Error())
 		}

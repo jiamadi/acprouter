@@ -89,6 +89,9 @@ func (s *session) setUnifiedModel(id string, init acp.Object, replace bool) (jso
 	if switching {
 		b = s.warm[target]
 		if replace || b == nil || b.ctx.Err() != nil {
+			if !replace && b != nil && b.ctx.Err() != nil {
+				<-b.done
+			}
 			binding := s.Native[target]
 			if replace {
 				binding.ID = ""
