@@ -14,8 +14,8 @@ import (
 )
 
 type Turn struct {
-	upper, real       map[string]fs.FileInfo
-	upperGit, realGit map[string]fs.FileInfo
+	upper, real map[string]fs.FileInfo
+	git         map[string]gitTurn
 }
 
 func snapshot(root string, upper bool) (map[string]fs.FileInfo, error) {
@@ -68,18 +68,11 @@ func (w *Workspace) Begin() (*Turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	realGit, err := snapshotGit(filepath.Join(w.source, ".git"))
+	git, err := w.beginGit(real, upper)
 	if err != nil {
 		return nil, err
 	}
-	if err := w.refreshGit(realGit); err != nil {
-		return nil, fmt.Errorf("refresh .git: %w", err)
-	}
-	upperGit, err := snapshotGit(filepath.Join(w.upper, ".git"))
-	if err != nil {
-		return nil, err
-	}
-	return &Turn{real: real, upper: upper, realGit: realGit, upperGit: upperGit}, nil
+	return &Turn{real: real, upper: upper, git: git}, nil
 }
 
 func (w *Workspace) refreshFile(rel string) error {
@@ -125,7 +118,7 @@ var replayMu sync.Mutex
 // Finish collects changes after a turn ends.
 // When apply is false it checks for conflicts without writing back;
 // plain text changes are written back via the write callback (ultimately the client's fs/write_text_file),
-// while deletions and renames cannot be applied safely and are exported as a patch for manual review.
+// including empty contents for deleted text files.
 func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error) error {
 	upper, err := snapshot(w.upper, true)
 	if err != nil {
@@ -144,19 +137,21 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 	if err != nil {
 		return err
 	}
-	if len(deletions) != 0 {
-		if !apply {
-			return nil
+	if apply {
+		if err := w.finishGit(t, false); err != nil {
+			return err
 		}
-		path, err := w.exportPatch(t, deletions, writes)
+	}
+	var checkout map[string]bool
+	if apply {
+		checkout, err = w.checkoutPaths(t, deletions, writes)
 		if err != nil {
 			return err
 		}
-		return fmt.Errorf("deletion or rename requires manual review; review the full patch at %s and apply it with git apply from the workspace root", path)
 	}
 	var failures []error
 	for _, rel := range writes {
-		if err := w.replay(t, rel, apply, write); err != nil {
+		if err := w.replay(t, rel, apply, checkout[rel], write); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", rel, err))
 		}
 	}
@@ -164,21 +159,78 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 		return errors.Join(failures...)
 	}
 	if apply {
-		return w.syncGit(t)
+		// Write destinations first, so a failed addition cannot clear its source.
+		if len(deletions) != 0 {
+			root, err := os.OpenRoot(w.source)
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			for _, rel := range deletions {
+				var err error
+				if checkout[rel] {
+					err = w.writeUnreviewed(t, rel, nil, 0, true)
+				} else {
+					err = w.clearDeletedText(root, t, rel, write)
+				}
+				if err != nil {
+					failures = append(failures, fmt.Errorf("%s: %w", rel, err))
+				}
+			}
+			if len(failures) != 0 {
+				return errors.Join(failures...)
+			}
+		}
+		return w.finishGit(t, true)
 	}
 	return nil
 }
 
-func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, string) error) error {
+func (w *Workspace) clearDeletedText(root *os.Root, t *Turn, rel string, write func(string, string) error) error {
+	if _, err := os.Lstat(filepath.Join(w.Mount, rel)); !errors.Is(err, fs.ErrNotExist) {
+		return errors.New("overlay deletion is inconsistent with the mounted workspace")
+	}
+	data, current, err := reviewFile(root, w.source, rel)
+	if err != nil {
+		return err
+	}
+	if !same(t.real[rel], current) {
+		return errors.New("workspace file changed during the prompt; overlay copy kept")
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return w.writeUnreviewed(t, rel, nil, 0, false)
+	}
+	if len(data) != 0 {
+		if err := write(filepath.Join(w.Real, rel), ""); err != nil {
+			return err
+		}
+	}
+	w.refresh[rel] = true
+	return nil
+}
+
+func (w *Workspace) replay(t *Turn, rel string, apply, checkout bool, write func(string, string) error) error {
 	info, err := regular(w.Mount, rel)
 	if err != nil {
 		return err
 	}
-	file, err := os.Open(filepath.Join(w.Mount, rel))
+	root, err := os.OpenRoot(w.Mount)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	file, err := root.Open(rel)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !same(info, opened) {
+		return errors.New("overlay file changed during writeback")
+	}
+	if checkout {
+		return w.writeUnreviewed(t, rel, file, info.Mode(), true)
+	}
 	data, err := io.ReadAll(io.LimitReader(file, MaxTextSize+1))
 	if err != nil {
 		return err
@@ -196,7 +248,13 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 		}
 	}
 	if !utf8.Valid(text) || bytes.IndexByte(text, 0) >= 0 {
-		return nil
+		if !apply {
+			return nil
+		}
+		if _, err := file.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		return w.writeUnreviewed(t, rel, file, info.Mode(), false)
 	}
 	if len(data) > MaxTextSize {
 		return fmt.Errorf("file exceeds %d bytes", MaxTextSize)
@@ -206,8 +264,8 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if current != nil && info.Mode().Perm() != current.Mode().Perm() ||
-		current == nil && info.Mode().Perm()&0111 != 0 {
+	// Existing files are replayed as text only. Keep the real file's mode.
+	if current == nil && info.Mode().Perm()&0111 != 0 {
 		return errors.New("permission changes stay in the isolated workspace")
 	}
 	if current != nil {

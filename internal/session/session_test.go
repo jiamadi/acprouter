@@ -16,6 +16,7 @@ import (
 	"github.com/jiamadi/acpcli/internal/acp"
 	"github.com/jiamadi/acpcli/internal/backend"
 	"github.com/jiamadi/acpcli/internal/pool"
+	"github.com/jiamadi/acpcli/internal/review"
 	"github.com/jiamadi/acpcli/internal/session"
 )
 
@@ -1050,5 +1051,93 @@ func TestParseToolKinds(t *testing.T) {
 	}
 	if _, err := session.ParseToolKinds("read,grep"); err == nil {
 		t.Fatal("unknown kind accepted")
+	}
+}
+
+func TestReviewSendsTextChangesToNativeClient(t *testing.T) {
+	if err := review.Check(); err != nil {
+		t.Skip(err)
+	}
+	cwd := t.TempDir()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	routerIn, clientOut := io.Pipe()
+	clientIn, routerOut := io.Pipe()
+	client := acp.NewPeer(clientIn, clientOut)
+	list := []backend.Definition{{
+		ID: "test", Name: "Test", Approval: backend.Approval{Auto: true},
+		Run: func(_ context.Context, mounted string, in io.Reader, out io.Writer) error {
+			p := acp.NewPeer(in, out)
+			return p.Read(func(msg acp.Message) {
+				switch msg.Method {
+				case "initialize":
+					p.Reply(msg.ID, acp.Raw(map[string]int{"protocolVersion": 1}), nil)
+				case "session/new":
+					p.Reply(msg.ID, acp.Raw(map[string]string{"sessionId": "native"}), nil)
+				case "session/prompt":
+					if err := os.WriteFile(filepath.Join(mounted, "pending.txt"), []byte("review me"), 0600); err != nil {
+						p.Reply(msg.ID, nil, acp.Failure(-32603, err.Error()))
+						return
+					}
+					p.Reply(msg.ID, acp.Raw(map[string]string{"stopReason": "end_turn"}), nil)
+				}
+			})
+		},
+	}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = session.Serve(ctx, routerIn, routerOut, list, list[0].ID, session.Store(t.TempDir()), session.Options{Review: true})
+	}()
+	defer func() {
+		cancel()
+		_ = clientOut.Close()
+		_ = clientIn.Close()
+		<-done
+	}()
+	requests := make(chan acp.Message, 4)
+	go func() {
+		_ = client.Read(func(msg acp.Message) {
+			if msg.ID != nil {
+				requests <- msg
+			}
+		})
+	}()
+	call := func(method string, params any) acp.Object {
+		t.Helper()
+		reply, err := client.Call(ctx, method, acp.Raw(params))
+		if err != nil {
+			t.Fatalf("%s: %v", method, err)
+		}
+		return acp.Decode[acp.Object](reply)
+	}
+	call("initialize", map[string]any{
+		"protocolVersion":    1,
+		"clientCapabilities": map[string]any{"fs": map[string]bool{"writeTextFile": true}},
+	})
+	id := acp.Decode[string](call("session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})["sessionId"])
+	wait, err := client.Start("session/prompt", acp.Raw(map[string]any{
+		"sessionId": id, "prompt": []map[string]string{{"type": "text", "text": "edit"}},
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-requests:
+		params := acp.Decode[map[string]string](msg.Params)
+		path := filepath.Join(cwd, "pending.txt")
+		if msg.Method != "fs/write_text_file" || params["path"] != path ||
+			params["content"] != "review me" || params["sessionId"] != id {
+			t.Fatalf("unexpected native Review request: %s %s", msg.Method, msg.Params)
+		}
+		if err := os.WriteFile(path, []byte(params["content"]), 0600); err != nil {
+			t.Fatal(err)
+		}
+		client.Reply(msg.ID, acp.Raw(map[string]string{}), nil)
+	case <-ctx.Done():
+		t.Fatal("Review did not send the changes to the client")
+	}
+	if _, err := wait(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

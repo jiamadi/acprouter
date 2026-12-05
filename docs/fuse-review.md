@@ -52,7 +52,7 @@ FUSE Overlay Mount (workspace.Mount, process cwd)
        ▼
 Turn Finish (diff upperdir vs baseline)
        ├── Edits to existing UTF-8 text (<= 8 MiB) ──▶ fs/write_text_file ──▶ Zed Review Changes
-       ├── Additions + deletions / renames / conflicts ──▶ unified .patch in temp dir (manual git apply)
+       ├── Concurrent text edits ──▶ unified .patch in temp dir (manual git apply)
        └── .git updates (git add / commit) ──▶ synced back with baseline & symlink guards
 ```
 
@@ -65,8 +65,8 @@ Standard sessions share one backend process per provider via `internal/pool`. Re
 
 ## 4. Writeback Rules & Patch Fallback
 
-- **Supported writebacks**: Regular UTF-8 text files up to **8 MiB** (`review.MaxTextSize`). File mode changes, binary files, and symlinks are not written back automatically.
-- **Deletions, renames, or concurrent edits**: When a turn deletes or renames text files, edits to existing text files still attempt writeback; new additions and deletions from that turn are exported together into one unified `.patch` in the system temp directory (so renames can be applied in full), and the patch path is returned in the turn result. Concurrent edits to real files also export a patch for manual review:
+- **Supported writebacks**: Regular UTF-8 text files up to **8 MiB** (`review.MaxTextSize`). Binary file changes and files attributable to a Git checkout sync directly. Existing file permissions are preserved except for Git checkout executable-bit changes. Symlinks and checkout files changed by filters or additional edits require manual handling.
+- **Deletions and renames**: Deleting a nonempty text file is shown as clearing its contents. A rename is shown as a new file and an edit that clears the old file. Keeping the clear leaves an empty file at the old path. An already-empty file has no deletion diff. Concurrent text edits can still produce a patch for manual review:
 
 ```sh
 git apply --stat <patch-path>

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jiamadi/acpcli/internal/acp"
 	"github.com/jiamadi/acpcli/internal/review"
@@ -439,12 +440,8 @@ func TestRewriteTextAcrossAllSplits(t *testing.T) {
 	}
 }
 
-func TestFinishExportsMoveAndEditsAsOnePatch(t *testing.T) {
-	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git is required to verify the exported patch")
-	}
-	real, patches := t.TempDir(), t.TempDir()
-	t.Setenv("TMPDIR", patches)
+func TestFinishWritesMoveAsAdditionAndClear(t *testing.T) {
+	real := t.TempDir()
 	write := func(root, name, content string) {
 		t.Helper()
 		path := filepath.Join(root, name)
@@ -457,6 +454,9 @@ func TestFinishExportsMoveAndEditsAsOnePatch(t *testing.T) {
 	}
 	write(real, "daemon.go", "package main\n")
 	write(real, "README.md", "before")
+	if err := os.Chmod(filepath.Join(real, "README.md"), 0600); err != nil {
+		t.Fatal(err)
+	}
 	write(real, "empty", "")
 	w := openWorkspace(t, real)
 	overlay := w.Mount
@@ -475,6 +475,9 @@ func TestFinishExportsMoveAndEditsAsOnePatch(t *testing.T) {
 		t.Fatal(err)
 	}
 	write(overlay, "README.md", "after")
+	if err := os.Chmod(filepath.Join(overlay, "README.md"), 0664); err != nil {
+		t.Fatal(err)
+	}
 	write(overlay, "new empty", "")
 	callback := func(path, content string) error {
 		t.Fatalf("unexpected writeback for %s", path)
@@ -483,44 +486,32 @@ func TestFinishExportsMoveAndEditsAsOnePatch(t *testing.T) {
 	if err := w.Finish(turn, false, callback); err != nil {
 		t.Fatal(err)
 	}
-	pattern := filepath.Join(patches, "*.patch")
-	if entries, err := filepath.Glob(pattern); err != nil || len(entries) != 0 {
-		t.Fatalf("cancelled turn exported a patch: %v, %v", entries, err)
+	var writes []string
+	if err := w.Finish(turn, true, func(path, content string) error {
+		rel, err := filepath.Rel(real, path)
+		if err != nil {
+			return err
+		}
+		writes = append(writes, rel)
+		write(real, rel, content)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
 	}
-	err = w.Finish(turn, true, callback)
-	paths, globErr := filepath.Glob(pattern)
-	if globErr != nil || err == nil || len(paths) != 1 || !strings.Contains(err.Error(), paths[0]) {
-		t.Fatalf("expected patch path in writeback result, got %v (files %v, glob error %v)", err, paths, globErr)
+	if got := strings.Join(writes, "|"); got != "README.md|"+target+"|new empty|daemon.go" {
+		t.Fatalf("writebacks: %s", got)
 	}
-	if _, err := os.Stat(filepath.Join(real, "daemon.go")); err != nil {
-		t.Fatalf("source changed before review: %v", err)
-	}
-	apply := func(args ...string) ([]byte, error) {
-		cmd := exec.Command("git", append([]string{"apply"}, append(args, paths[0])...)...)
-		cmd.Dir = real
-		return cmd.CombinedOutput()
-	}
-	write(real, "README.md", "concurrent change")
-	if out, err := apply("--check"); err == nil {
-		t.Fatalf("patch accepted a changed preimage: %s", out)
-	}
-	write(real, "README.md", "before")
-	if out, err := apply(); err != nil {
-		t.Fatalf("git apply: %v\n%s", err, out)
-	}
-	for path, want := range map[string]string{target: "package main\n", "README.md": "after", "new empty": ""} {
+	for path, want := range map[string]string{target: "package main\n", "README.md": "after", "daemon.go": "", "empty": "", "new empty": ""} {
 		if data, err := os.ReadFile(filepath.Join(real, path)); err != nil || string(data) != want {
 			t.Fatalf("%s: got %q, %v; want %q", path, data, err, want)
 		}
 	}
-	for _, path := range []string{"daemon.go", "empty"} {
-		if _, err := os.Stat(filepath.Join(real, path)); !os.IsNotExist(err) {
-			t.Fatalf("%s should have been removed: %v", path, err)
-		}
+	if info, err := os.Stat(filepath.Join(real, "README.md")); err != nil || info.Mode().Perm() != 0600 {
+		t.Fatalf("expected original README permissions, got %v, %v", info, err)
 	}
 }
 
-func TestFinishSkipsBinaryWithDifferentPermissions(t *testing.T) {
+func TestFinishSynchronizesBinaryWithoutReviewAndPreservesPermissions(t *testing.T) {
 	real := t.TempDir()
 	if err := os.Mkdir(filepath.Join(real, "bin"), 0700); err != nil {
 		t.Fatal(err)
@@ -556,6 +547,12 @@ func TestFinishSkipsBinaryWithDifferentPermissions(t *testing.T) {
 	}
 	if len(writes) != 1 || writes[0] != filepath.Join(real, "main.go") {
 		t.Fatalf("writeback paths = %v, want only main.go", writes)
+	}
+	if got, err := os.ReadFile(binary); err != nil || string(got) != "\x7fELF\x00new" {
+		t.Fatalf("binary writeback = %q, %v", got, err)
+	}
+	if info, err := os.Stat(binary); err != nil || info.Mode().Perm() != 0700 {
+		t.Fatalf("binary mode = %v, %v", info, err)
 	}
 }
 
@@ -728,4 +725,142 @@ func openWorkspace(t *testing.T, cwd string) *review.Workspace {
 		}
 	})
 	return w
+}
+
+func TestFinishSynchronizesNestedGitBranch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	root := t.TempDir()
+	nested := filepath.Join(root, "idd-go")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	save := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(nested, "version.txt"), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		run(nested, "add", "version.txt")
+		run(nested, "commit", "-m", content)
+	}
+	run(nested, "init", "-b", "main")
+	save("main")
+	obsolete := filepath.Join(nested, "recommend", "obsolete.txt")
+	if err := os.Mkdir(filepath.Dir(obsolete), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(obsolete, []byte("main only"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(nested, "add", "recommend/obsolete.txt")
+	run(nested, "commit", "-m", "add obsolete file")
+	run(nested, "switch", "-c", "feature")
+	run(nested, "rm", "recommend/obsolete.txt")
+	save("feature")
+	run(nested, "switch", "main")
+
+	w := openWorkspace(t, root)
+	mounted := filepath.Join(w.Mount, "idd-go")
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	run(mounted, "switch", "feature")
+	external := filepath.Join(nested, "external.txt")
+	if err := os.WriteFile(external, []byte("staged outside FUSE"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(nested, "add", "external.txt")
+	if err := w.Finish(turn, true, func(path, _ string) error {
+		t.Fatalf("wrote %s after a real staging conflict", path)
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "staged entries changed") {
+		t.Fatalf("expected staging conflict, got %v", err)
+	}
+	if branch := run(nested, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("conflicted checkout changed the branch to %q", branch)
+	}
+	run(nested, "restore", "--staged", "external.txt")
+	if err := os.Remove(external); err != nil {
+		t.Fatal(err)
+	}
+	index := filepath.Join(nested, ".git", "index")
+	cacheTime := time.Now().Add(-time.Hour)
+	if err := os.Chtimes(index, cacheTime, cacheTime); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Finish(turn, true, func(path, _ string) error {
+		t.Fatalf("checkout was sent to Review: %s", path)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if branch := run(nested, "branch", "--show-current"); branch != "feature" {
+		t.Fatalf("real branch = %q", branch)
+	}
+	if data, err := os.ReadFile(filepath.Join(nested, "version.txt")); err != nil || string(data) != "feature" {
+		t.Fatalf("real checkout: %q, %v", data, err)
+	}
+	if _, err := os.Stat(obsolete); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("checkout should delete obsolete.txt: %v", err)
+	}
+	if status := run(nested, "status", "--porcelain"); status != "" {
+		t.Fatalf("real checkout is dirty: %s", status)
+	}
+
+	turn, err = w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(mounted, "version.txt"), []byte("agent change"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run(nested, "switch", "main")
+	err = w.Finish(turn, true, func(path, _ string) error {
+		t.Fatalf("wrote to %s after the real branch changed", path)
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "real Git HEAD changed") {
+		t.Fatalf("expected external branch conflict, got %v", err)
+	}
+}
+
+func TestFinishExpandsRemovedDirectoryIntoFileChanges(t *testing.T) {
+	real := t.TempDir()
+	path := filepath.Join("recommend", "nested", "main.go")
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(real, path)), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(real, path), []byte("package main"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	w := openWorkspace(t, real)
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(w.Mount, "recommend")); err != nil {
+		t.Fatal(err)
+	}
+	var writes []string
+	err = w.Finish(turn, true, func(got, content string) error {
+		if content != "" {
+			t.Fatalf("expected an empty write for %s", got)
+		}
+		writes = append(writes, got)
+		return nil
+	})
+	if err != nil || len(writes) != 1 || writes[0] != filepath.Join(real, path) {
+		t.Fatalf("expected one file writeback, got %v, %v", writes, err)
+	}
 }

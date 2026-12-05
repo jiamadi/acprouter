@@ -25,8 +25,26 @@ func (w *Workspace) splitChanges(t *Turn, upper map[string]fs.FileInfo, changes 
 			if !filepath.IsLocal(target) || target == "." || excluded(target) {
 				return nil, nil, fmt.Errorf("invalid overlay deletion: %s", rel)
 			}
-			if t.real[target] != nil {
+			info := t.real[target]
+			if info == nil {
+				continue
+			}
+			if !info.IsDir() {
 				deleted[target] = true
+				continue
+			}
+			// A directory whiteout hides the whole lower subtree. Writeback
+			// operates on the original file entries, never on the directory.
+			prefix := target + string(filepath.Separator)
+			for path, entry := range t.real {
+				if !entry.IsDir() && strings.HasPrefix(path, prefix) {
+					_, err := os.Lstat(filepath.Join(w.Mount, path))
+					if errors.Is(err, fs.ErrNotExist) {
+						deleted[path] = true
+					} else if err != nil {
+						return nil, nil, err
+					}
+				}
 			}
 		default:
 			writes = append(writes, rel)
@@ -104,8 +122,7 @@ func (w *Workspace) exportPatch(t *Turn, deletions, writes []string) (string, er
 			if info == nil {
 				return "", fmt.Errorf("%s: overlay file disappeared", rel)
 			}
-			if current != nil && info.Mode().Perm() != current.Mode().Perm() ||
-				current == nil && info.Mode().Perm()&0111 != 0 {
+			if current == nil && info.Mode().Perm()&0111 != 0 {
 				return "", fmt.Errorf("%s: permission changes stay in the isolated workspace", rel)
 			}
 			if current != nil && bytes.Equal(old, next) {
@@ -125,6 +142,14 @@ func (w *Workspace) exportPatch(t *Turn, deletions, writes []string) (string, er
 }
 
 func patchText(root *os.Root, base, rel string) ([]byte, fs.FileInfo, error) {
+	data, info, err := reviewFile(root, base, rel)
+	if err == nil && (!utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0) {
+		return nil, nil, errors.New("patch export requires UTF-8 text")
+	}
+	return data, info, err
+}
+
+func reviewFile(root *os.Root, base, rel string) ([]byte, fs.FileInfo, error) {
 	info, err := regular(base, rel)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, nil, nil
@@ -146,9 +171,6 @@ func patchText(root *os.Root, base, rel string) ([]byte, fs.FileInfo, error) {
 	}
 	if closed, err := file.Stat(); err != nil || !same(info, closed) {
 		return nil, nil, errors.New("file changed while reading")
-	}
-	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return nil, nil, errors.New("patch export requires UTF-8 text")
 	}
 	return data, info, nil
 }

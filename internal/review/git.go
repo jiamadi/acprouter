@@ -125,6 +125,121 @@ func isGitObjectPath(rel string) bool {
 	return strings.HasPrefix(rel, prefix)
 }
 
+type gitTurn struct {
+	upperGit, realGit map[string]fs.FileInfo
+	head              []byte
+	index             []byte
+}
+
+func (w *Workspace) gitWorkspace(rel string) *Workspace {
+	return &Workspace{
+		source: filepath.Join(w.source, rel),
+		upper:  filepath.Join(w.upper, rel),
+		Mount:  filepath.Join(w.Mount, rel),
+	}
+}
+
+func (w *Workspace) beginGit(real, upper map[string]fs.FileInfo) (map[string]gitTurn, error) {
+	var roots []string
+	for rel, info := range real {
+		if info.IsDir() {
+			roots = append(roots, rel)
+		}
+	}
+	slices.Sort(roots)
+	git := make(map[string]gitTurn)
+	for _, rel := range roots {
+		repo := w.gitWorkspace(rel)
+		hasGit, err := hasGitDir(repo.source)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", rel, err)
+		}
+		// Keep root-level git init working even when .git does not exist yet.
+		if !hasGit && rel != "." {
+			continue
+		}
+		realGit, err := snapshotGit(filepath.Join(repo.source, ".git"))
+		if err != nil {
+			return nil, err
+		}
+		if realGit == nil {
+			continue
+		}
+		head, err := gitHead(repo.source)
+		if err != nil {
+			return nil, err
+		}
+		if hasGit {
+			mountedHead, err := gitHead(repo.Mount)
+			if err != nil {
+				return nil, err
+			}
+			if !bytes.Equal(head, mountedHead) {
+				for path := range upper {
+					if rel == "." || strings.HasPrefix(path, rel+string(filepath.Separator)) {
+						return nil, fmt.Errorf("%s: Review and real workspaces are on different Git HEADs with isolated file changes; reopen Review on the real branch", rel)
+					}
+				}
+			}
+		}
+		if err := repo.refreshGit(realGit); err != nil {
+			return nil, fmt.Errorf("refresh %s: %w", filepath.Join(rel, ".git"), err)
+		}
+		upperGit, err := snapshotGit(filepath.Join(repo.upper, ".git"))
+		if err != nil {
+			return nil, err
+		}
+		var index []byte
+		if realGit[filepath.Join(".git", "index")] != nil {
+			index, err = gitIndex(repo.source)
+			if err != nil {
+				return nil, err
+			}
+		}
+		git[rel] = gitTurn{upperGit: upperGit, realGit: realGit, head: head, index: index}
+	}
+	return git, nil
+}
+
+func gitHead(dir string) ([]byte, error) {
+	rel := filepath.Join(".git", "HEAD")
+	if err := ensureSafeGitPath(dir, rel); err != nil && !isMissingPathErr(err) {
+		return nil, err
+	}
+	head, err := readFile(filepath.Join(dir, rel))
+	if isMissingPathErr(err) {
+		return nil, nil
+	}
+	return head, err
+}
+
+func (w *Workspace) finishGit(t *Turn, apply bool) error {
+	roots := make([]string, 0, len(t.git))
+	for rel := range t.git {
+		roots = append(roots, rel)
+	}
+	slices.Sort(roots)
+	for _, rel := range roots {
+		repo := w.gitWorkspace(rel)
+		baseline := t.git[rel]
+		// Linked worktrees use a .git file, which points outside the overlay.
+		if baseline.realGit == nil {
+			continue
+		}
+		head, err := gitHead(repo.source)
+		if err != nil {
+			return err
+		}
+		if !bytes.Equal(head, baseline.head) {
+			return fmt.Errorf("%s: real Git HEAD changed during the prompt", rel)
+		}
+		if err := repo.syncGit(baseline, apply); err != nil {
+			return fmt.Errorf("%s: %w", rel, err)
+		}
+	}
+	return nil
+}
+
 func (w *Workspace) refreshGit(realGit map[string]fs.FileInfo) error {
 	hasDir, err := hasGitDir(w.source)
 	if err != nil || !hasDir {
@@ -255,7 +370,7 @@ func (w *Workspace) restoreEntryToMount(target string) error {
 // syncGit copies .git changes made inside the overlay back to the real repository
 // (for example, when the agent runs git add / git commit in the isolated workspace).
 // Each target is checked against the turn baseline; if real .git changed externally, the overlay copy is kept and an error is returned.
-func (w *Workspace) syncGit(t *Turn) error {
+func (w *Workspace) syncGit(t gitTurn, apply bool) error {
 	sourceInfo, err := os.Lstat(filepath.Join(w.source, ".git"))
 	if err == nil && !sourceInfo.IsDir() {
 		return nil
@@ -340,6 +455,25 @@ func (w *Workspace) syncGit(t *Turn) error {
 	}
 	slices.Sort(deletionList)
 
+	indexPath := filepath.Join(".git", "index")
+	if apply && (slices.Contains(entries, indexPath) || slices.Contains(deletionList, indexPath)) {
+		if info, err := os.Lstat(filepath.Join(w.source, ".git")); err == nil && info.IsDir() {
+			root, err := os.OpenRoot(filepath.Join(w.source, ".git"))
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			lock, err := root.OpenFile("index.lock", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+			if err != nil {
+				return fmt.Errorf("lock Git index for synchronization: %w", err)
+			}
+			defer func() {
+				_ = lock.Close()
+				_ = root.Remove("index.lock")
+			}()
+		}
+	}
+
 	// Validate every target against the turn-start baseline before modifying real .git.
 	// If real .git was modified externally in the meantime, preserve the overlay copy and report an error.
 	for _, target := range deletionList {
@@ -356,7 +490,16 @@ func (w *Workspace) syncGit(t *Turn) error {
 			current = nil
 		}
 		if !sameGitBaseline(t.realGit[rel], current) {
-			return fmt.Errorf("%s: workspace .git changed during the prompt; overlay copy kept", rel)
+			if rel != filepath.Join(".git", "index") || t.realGit[rel] == nil || current == nil {
+				return fmt.Errorf("%s: workspace .git changed during the prompt; overlay copy kept", rel)
+			}
+			index, err := gitIndex(w.source)
+			if err != nil {
+				return err
+			}
+			if !bytes.Equal(index, t.index) {
+				return fmt.Errorf("%s: staged entries changed during the prompt; overlay copy kept", rel)
+			}
 		}
 		if current != nil && current.IsDir() && !upperGit[rel].IsDir() {
 			if err := validateGitSubtreeBaseline(w.source, rel, t.realGit); err != nil {
@@ -365,6 +508,9 @@ func (w *Workspace) syncGit(t *Turn) error {
 		}
 	}
 
+	if !apply {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Join(w.source, ".git"), 0755); err != nil {
 		return err
 	}
