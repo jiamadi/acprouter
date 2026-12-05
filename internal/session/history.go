@@ -46,6 +46,9 @@ func (s *session) endHistoryContext(number int) string {
 	return fmt.Sprintf("[end acpcli context %s/%d]", s.id, number)
 }
 
+// markPrompt prepends a turn marker and handoff context to the user prompt.
+// The marker has the form [acpcli session <id> turn <n>]; backends echo it back on replay
+// so indexReplay can slice the flat native history back into individual turns.
 func (s *session) markPrompt(params acp.Object, number int, context string) {
 	marker := fmt.Sprintf("%s%d]\n%s%s\n", s.markerPrefix(), number, context, s.endHistoryContext(number))
 	blocks := acp.Decode[[]acp.Object](params["prompt"])
@@ -79,8 +82,8 @@ func historyUpdate(msg acp.Message) acp.Object {
 	return nil
 }
 
-// indexReplay splits one native history using the marker in each submitted
-// prompt. A provider can replay the marker and the user's text in one chunk.
+// indexReplay slices a backend's flat replay stream into turns using the markers injected on prompt submission.
+// Some backends return the marker and user text inside the same chunk, so any remainder after the marker is preserved.
 func (s *session) indexReplay(messages []acp.Message) ([]acp.Object, map[int][]acp.Object) {
 	var legacy []acp.Object
 	turns := make(map[int][]acp.Object)
@@ -118,7 +121,8 @@ func (s *session) indexReplay(messages []acp.Message) ([]acp.Object, map[int][]a
 }
 
 func (s *session) appendHistory(events []acp.Object) {
-	// Stored events stay complete; only what is replayed to the client is filtered.
+	// Persisted events are kept unfiltered; hide-tools filtering is applied only when replaying to the client
+	// so history remains complete across tool-filter changes and handoffs.
 	hide := newToolFilter(s.router.options.HideTools)
 	for _, event := range events {
 		if s.promptTitle.Load() == nil && acp.Decode[string](event["sessionUpdate"]) == "user_message_chunk" {
@@ -134,8 +138,9 @@ func (s *session) appendHistory(events []acp.Object) {
 	}
 }
 
-// restoreHistory is called while the session operation is locked. Temporary
-// attachments replay old native threads without publishing to the frontend.
+// restoreHistory must be called under the session op lock.
+// It temporarily opens backend sessions to read native history without publishing raw updates to the client,
+// then interleaves turns in unified order for replay.
 func (s *session) restoreHistory(active *connection, init acp.Object, backendID, nativeID string) *acp.Error {
 	cache := make(map[historyBinding]map[int][]acp.Object)
 	legacy := s.ArchiveOrigin
@@ -259,7 +264,8 @@ func (s *session) rememberText(number int, events []acp.Object) {
 	s.rememberTurn(handoffTurn{Number: number, User: user, Assistant: assistant})
 }
 
-// Older sessions may have native history without acpcli turn numbers.
+// Legacy sessions may have only native backend history without acpcli turn markers.
+// Split turns roughly at user_message_chunk boundaries so handoff context can still be built.
 func (s *session) rememberOrigin(events []acp.Object) {
 	var turns [][]acp.Object
 	startedReply := false

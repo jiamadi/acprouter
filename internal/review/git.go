@@ -96,7 +96,8 @@ func whiteoutTarget(rel string, info fs.FileInfo) (target string, isOpaque, isWh
 	return "", false, false
 }
 
-// ensureSafeGitPath rejects paths whose existing ancestors under sourceRoot traverse symlinks.
+// ensureSafeGitPath rejects any .git path under sourceRoot reached via a symlink.
+// .git can reference worktrees or alternates outside the repository, so symlinks must never be followed.
 func ensureSafeGitPath(sourceRoot, rel string) error {
 	if !isGitPath(rel) || rel == ".git" {
 		return fmt.Errorf("invalid git path: %s", rel)
@@ -177,8 +178,8 @@ func (w *Workspace) refreshGit(realGit map[string]fs.FileInfo) error {
 		}
 	}
 
-	// Also surface new or updated files in w.source/.git that fuse-overlayfs
-	// may hide behind cached lower directory/file entries.
+	// fuse-overlayfs can hide newly added or updated files in real .git behind cached lower dentries;
+	// diff and copy them explicitly so the agent sees external commits inside the mount.
 	if len(realGit) == 0 {
 		return nil
 	}
@@ -251,6 +252,9 @@ func (w *Workspace) restoreEntryToMount(target string) error {
 	return w.restoreMissingFromSource(target)
 }
 
+// syncGit copies .git changes made inside the overlay back to the real repository
+// (for example, when the agent runs git add / git commit in the isolated workspace).
+// Each target is checked against the turn baseline; if real .git changed externally, the overlay copy is kept and an error is returned.
 func (w *Workspace) syncGit(t *Turn) error {
 	sourceInfo, err := os.Lstat(filepath.Join(w.source, ".git"))
 	if err == nil && !sourceInfo.IsDir() {
@@ -336,7 +340,8 @@ func (w *Workspace) syncGit(t *Turn) error {
 	}
 	slices.Sort(deletionList)
 
-	// Validate every target against the turn baseline before mutating w.source/.git.
+	// Validate every target against the turn-start baseline before modifying real .git.
+	// If real .git was modified externally in the meantime, preserve the overlay copy and report an error.
 	for _, target := range deletionList {
 		if err := validateGitSubtreeBaseline(w.source, target, t.realGit); err != nil {
 			return err
@@ -363,7 +368,7 @@ func (w *Workspace) syncGit(t *Turn) error {
 	if err := os.MkdirAll(filepath.Join(w.source, ".git"), 0755); err != nil {
 		return err
 	}
-	// Apply deletions deepest-first.
+	// Delete deepest paths first (files before directories) so non-empty directories can be removed cleanly.
 	for i := len(deletionList) - 1; i >= 0; i-- {
 		if err := os.RemoveAll(filepath.Join(w.source, deletionList[i])); err != nil {
 			return err

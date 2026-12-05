@@ -8,6 +8,9 @@ import (
 	"unicode"
 )
 
+// Expand attempts to expand a "/skill-name args" prompt into the skill body.
+// The command name must match the directory name exactly; if no skill matches, it returns ("", false)
+// so the caller can try backend-native syntax. The boolean reports whether expansion occurred.
 func (c Catalog) Expand(text string) (string, bool) {
 	text = strings.TrimSpace(text)
 	if !strings.HasPrefix(text, "/") {

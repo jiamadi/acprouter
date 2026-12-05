@@ -10,14 +10,16 @@ import (
 	"github.com/jiamadi/acpcli/internal/backend"
 )
 
-// Prewarm exercises session/new as well as initialize, since some adapters
-// initialize their runtime only on the first real session.
+// Prewarm executes both initialize and session/new.
+// Some adapters only finish initializing their runtime when the first real session opens,
+// so initialize alone is not sufficient to warm them up.
 func (p *Pool) Prewarm(ctx context.Context) error {
 	_, err := DiscoverCatalog(ctx, p.Definition())
 	return err
 }
 
-// DiscoverCatalog opens a short-lived session to obtain native model options.
+// DiscoverCatalog opens a short-lived session in a temporary directory solely to fetch native model config options.
+// The temporary directory is cleaned up with the session so prewarming never touches the user's workspace.
 func DiscoverCatalog(ctx context.Context, definition backend.Definition) (json.RawMessage, error) {
 	cwd, err := os.MkdirTemp("", "acpcli-prewarm-")
 	if err != nil {

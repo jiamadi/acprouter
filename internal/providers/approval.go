@@ -16,9 +16,9 @@ const (
 	skipPermissionsAliasEv = "ACPCLI_ANTIGRAVITY_SKIP_PERMISSIONS"
 )
 
-// ApprovalSpec resolves the approval setting. An explicit --approval or
-// ACPCLI_APPROVAL wins. Otherwise the older ACPCLI_SKIP_PERMISSIONS switch
-// still works (false means ask, true means full). With neither, it is full.
+// ApprovalSpec resolves the effective approval level specification.
+// Precedence: explicit --approval > ACPCLI_APPROVAL > legacy ACPCLI_SKIP_PERMISSIONS
+// (and its Antigravity alias, where false maps to ask and true maps to full); defaults to full.
 func ApprovalSpec(spec string, explicit bool) (string, error) {
 	if explicit {
 		return spec, nil
@@ -40,7 +40,7 @@ func ApprovalSpec(spec string, explicit bool) (string, error) {
 	return backend.ApprovalFull, nil
 }
 
-// LogApprovals records the level applied to each backend.
+// LogApprovals logs the effective approval policy per backend to aid troubleshooting permission prompts.
 func LogApprovals(list []backend.Definition) {
 	for _, def := range list {
 		if def.Approval.Level == "" {
@@ -50,10 +50,9 @@ func LogApprovals(list []backend.Definition) {
 	}
 }
 
-// applyApproval selects one approval level per backend.
-// A bare level applies to every backend. id=level pairs override one backend.
-// agy is the alias of antigravity. An explicit ACPCLI_*_COMMAND keeps its
-// own arguments; the level still selects that backend's mode and auto-reply.
+// applyApproval selects an approval level for each backend.
+// A single level applies to all backends; id=level overrides individual backends (agy aliases antigravity).
+// When ACPCLI_*_COMMAND is set explicitly, user command flags are preserved while mode and auto-approve still apply.
 func applyApproval(list []backend.Definition, spec string, explicitCommand map[string]bool) ([]backend.Definition, error) {
 	levels, err := parseApproval(spec, list)
 	if err != nil {

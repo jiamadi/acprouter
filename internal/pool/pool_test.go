@@ -76,7 +76,8 @@ func TestSharedBackendReplaysHistoryWhileClientIsBusy(t *testing.T) {
 	send(1, "initialize", acp.Raw(acp.Object{"protocolVersion": acp.Raw(1)}))
 	read()
 	send(2, "session/load", acp.Raw(map[string]string{"sessionId": "existing"}))
-	// Keep the client unreadable until the backend finishes sending its history.
+	// Avoid reading client traffic until the backend finishes pushing replay
+	// so we verify replay and the RPC response are batched atomically ahead of live updates.
 	select {
 	case <-replayed:
 	case <-ctx.Done():

@@ -6,6 +6,10 @@ import (
 	"github.com/jiamadi/acpcli/internal/acp"
 )
 
+// handle is the single entry point for front-end ACP requests.
+// Session-scoped requests are matched by sessionId and serialized:
+// normal requests fail with "session is busy" when busy, while option requests enter the deferred queue.
+// Requests run in async workers so the front-end read loop is never blocked.
 func (r *router) handle(msg acp.Message) {
 	params := acp.Decode[acp.Object](msg.Params)
 	switch msg.Method {
@@ -23,9 +27,8 @@ func (r *router) handle(msg acp.Message) {
 			"agentInfo":       map[string]string{"name": "acpcli", "title": "ACP Router", "version": "0.1.0"},
 			"agentCapabilities": map[string]any{
 				"loadSession": r.store != "",
-				// Image blocks pass through to the backend untouched. Codex, Cursor
-				// and Antigravity all take them; embedded context stays off because
-				// Cursor does not accept it.
+				// Forward image blocks verbatim: Codex, Cursor, and Antigravity all accept images.
+				// Keep embeddedContext disabled because Cursor rejects that input type.
 				"promptCapabilities":  map[string]bool{"image": true, "audio": false, "embeddedContext": false},
 				"sessionCapabilities": map[string]any{"list": map[string]any{}},
 			},

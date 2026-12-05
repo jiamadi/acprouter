@@ -169,7 +169,7 @@ func TestFinishDetectsExternalGitConflictAndCancelledTurn(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Cancelled turn must not touch real/.git.
+	// Cancelled turns must not modify the real repository's .git.
 	if err := w.Finish(turn, false, func(path, content string) error { return nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -177,7 +177,7 @@ func TestFinishDetectsExternalGitConflictAndCancelledTurn(t *testing.T) {
 		t.Fatalf("cancelled turn modified real ref: %q", got)
 	}
 
-	// External update to real/.git during turn must trigger conflict error.
+	// Concurrent external edits to real .git during a turn must trigger a conflict error instead of silently overwriting.
 	if err := os.WriteFile(refReal, []byte("3333\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -242,7 +242,7 @@ func TestOpenGitAddCommitAndRefreshInOverlay(t *testing.T) {
 		return os.WriteFile(path, []byte(content), 0644)
 	}
 
-	// Turn 1: edit code + git add + git commit in mount.
+	// Turn 1: edit code, git add, and git commit inside the mount.
 	turn1, err := w.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -263,7 +263,7 @@ func TestOpenGitAddCommitAndRefreshInOverlay(t *testing.T) {
 		t.Fatalf("real repo status = %q, want clean", status)
 	}
 
-	// Turn 2: cancelled branch creation must not leak to realDir and should roll back on next Begin.
+	// Turn 2: a cancelled branch creation must not leak to the real repo and must roll back on the next Begin.
 	turn2, err := w.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -276,7 +276,7 @@ func TestOpenGitAddCommitAndRefreshInOverlay(t *testing.T) {
 		t.Fatalf("cancelled branch leaked to realDir: %q", branches)
 	}
 
-	// External commit in realDir between turns must be visible in w.Mount on Turn 3.
+	// External commits in the real directory between turns must become visible inside the mount on turn 3.
 	runGit(realDir, "commit", "--allow-empty", "-m", "external")
 	turn3, err := w.Begin()
 	if err != nil {
@@ -421,7 +421,7 @@ func TestRewriteTextAcrossAllSplits(t *testing.T) {
 		}
 	}
 
-	// Verify small 3-byte chunks also preserve exact output.
+	// Verify that splitting into 3-byte chunks still produces output identical to the original text.
 	var out, prev, tail string
 	for i := 0; i < len(input); i += 3 {
 		end := min(i+3, len(input))
@@ -629,7 +629,7 @@ func TestOpenKeyedDeterministicAndFallback(t *testing.T) {
 	}
 	mount1 := w1.Mount
 
-	// Distinct keys must not collide.
+	// Distinct keys must not map to the same mount directory.
 	wOther, err := review.OpenKeyed(ctx, realDir, t.Name()+"-sess\x00codex")
 	if err != nil {
 		_ = w1.Close()
@@ -645,7 +645,7 @@ func TestOpenKeyedDeterministicAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Opening the same key while w1 still holds the lock falls back cleanly.
+	// Opening the same key while w1 still holds the lock must cleanly fall back to a temporary directory.
 	wFallback, err := review.OpenKeyed(ctx, realDir, key)
 	if err != nil {
 		_ = w1.Close()
@@ -665,7 +665,7 @@ func TestOpenKeyedDeterministicAndFallback(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Reopening after close must reuse the exact same mount path.
+	// Reopening the same key after closing must reuse the exact same mount path.
 	wReopened, err := review.OpenKeyed(ctx, realDir, key)
 	if err != nil {
 		t.Fatal(err)

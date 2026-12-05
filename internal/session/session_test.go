@@ -99,7 +99,7 @@ func TestFullApprovalAnswersPermission(t *testing.T) {
 			if acp.Decode[string](reply["stopReason"]) != "end_turn" {
 				t.Fatalf("prompt = %s", reply)
 			}
-			// The peer has already dispatched notifications preceding the reply.
+			// The peer dispatches notifications before sending its reply, so pre-reply updates must be visible here.
 			for len(events) > 0 {
 				checkEvent(<-events)
 			}
@@ -554,21 +554,21 @@ func TestDeferredOptionUnifiedCrossBackend(t *testing.T) {
 	}
 	<-turn1Entered
 
-	// Another concurrent prompt must still fail with session is busy.
+	// Sending another prompt while a turn is active must still fail with "session is busy".
 	if _, busyErr := client.Call(ctx, "session/prompt", acp.Raw(map[string]any{
 		"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "concurrent"}},
 	})); busyErr == nil || busyErr.Message != "session is busy" {
 		t.Fatalf("expected session is busy for concurrent prompt, got %+v", busyErr)
 	}
 
-	// Unknown model must still fail immediately while busy.
+	// Unknown models must still error immediately while busy instead of being deferred until turn end.
 	if _, badErr := client.Call(ctx, "session/set_config_option", acp.Raw(map[string]string{
 		"sessionId": sid, "configId": "acpcli/model", "value": "unknown/x",
 	})); badErr == nil || badErr.Code != -32602 {
 		t.Fatalf("expected invalid params for unknown model, got %+v", badErr)
 	}
 
-	// Queue multiple changes while busy; latest per option wins.
+	// Queue multiple option updates while busy; only the last value per option key should apply.
 	call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "thought_level", "value": "low"})
 	resThought := call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "thought_level", "value": "high"})
 	resModel := call("session/set_model", map[string]string{"sessionId": sid, "modelId": "cursor/fast"})
@@ -578,7 +578,7 @@ func TestDeferredOptionUnifiedCrossBackend(t *testing.T) {
 		t.Fatalf("expected optimistic configOptions, got model=%s thought=%s", resModel["configOptions"], resThought["configOptions"])
 	}
 
-	// Current turn must not have been changed yet.
+	// Queued options must not take effect yet; the active turn still runs with the previous configuration.
 	mu.Lock()
 	if len(eventsLog) != 1 || eventsLog[0] != "codex:prompt-start" {
 		t.Fatalf("unexpected backend calls while turn 1 is active: %v", eventsLog)
@@ -591,7 +591,7 @@ func TestDeferredOptionUnifiedCrossBackend(t *testing.T) {
 		t.Fatalf("turn 1 failed: %s %+v", reply1, err1)
 	}
 
-	// Wait for config_option_update reflecting cursor's real options after turn 1.
+	// Wait for config_option_update reflecting cursor's real options after turn 1 completes.
 	var sawConfigUpdate bool
 	for !sawConfigUpdate {
 		select {
@@ -608,7 +608,7 @@ func TestDeferredOptionUnifiedCrossBackend(t *testing.T) {
 		}
 	}
 
-	// Next prompt runs on cursor/fast without needing any extra call.
+	// The next prompt should run directly on cursor/fast without extra calls.
 	call("session/prompt", map[string]any{
 		"sessionId": sid,
 		"prompt":    []map[string]string{{"type": "text", "text": "turn-two"}},
@@ -739,25 +739,25 @@ func TestDeferredOptionStdioCancelledTurnAndFailureRevert(t *testing.T) {
 	}
 	<-turn1Entered
 
-	// Switching backend after prompt started in stdio mode is still rejected.
+	// Switching backends after the first prompt must still be rejected in stdio mode.
 	if _, err := client.Call(ctx, "session/set_config_option", acp.Raw(map[string]string{
 		"sessionId": sid, "configId": "acpcli/backend", "value": "codex",
 	})); err == nil || !strings.Contains(err.Message, "backend is locked") {
 		t.Fatalf("expected backend locked error, got %+v", err)
 	}
 
-	// Unprefixed/wrong-prefixed model in stdio mode is still rejected.
+	// Unprefixed or wrong-prefix model IDs must still be rejected in stdio mode.
 	if _, err := client.Call(ctx, "session/set_config_option", acp.Raw(map[string]string{
 		"sessionId": sid, "configId": "model", "value": "wrong/sonnet",
 	})); err == nil || !strings.Contains(err.Message, "expected a model ID prefixed by claude/") {
 		t.Fatalf("expected prefix error, got %+v", err)
 	}
 
-	// Valid native options and set_mode succeed immediately while busy.
+	// Valid native config options and set_mode must still succeed immediately while busy.
 	call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "thought_level", "value": "high"})
 	call("session/set_mode", map[string]string{"sessionId": sid, "modeId": "plan"})
 
-	// Cancel turn 1; deferred options still apply for turn 2.
+	// Cancel turn 1; queued options must still take effect for turn 2.
 	if err := client.Send(acp.Message{Method: "session/cancel", Params: acp.Raw(map[string]string{"sessionId": sid})}); err != nil {
 		t.Fatal(err)
 	}
@@ -791,7 +791,7 @@ func TestDeferredOptionStdioCancelledTurnAndFailureRevert(t *testing.T) {
 		"prompt":    []map[string]string{{"type": "text", "text": "turn-two"}},
 	})
 
-	// If a deferred option is rejected by the backend on apply, config_option_update reverts it.
+	// If a deferred option is rejected by the backend when applied, config_option_update should revert it.
 	waitTurn3, rpcErr := client.Start("session/prompt", acp.Raw(map[string]any{
 		"sessionId": sid,
 		"prompt":    []map[string]string{{"type": "text", "text": "turn-three"}},

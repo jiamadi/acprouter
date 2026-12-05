@@ -14,6 +14,8 @@ import (
 	"github.com/jiamadi/acpcli/internal/acp"
 )
 
+// ToBackend rewrites real workspace paths in outgoing ACP params to mount paths.
+// When cwd is a symlink, the resolved source path is also mapped.
 func (w *Workspace) ToBackend(params acp.Object) acp.Object {
 	params = mapObject(params, w.Real, w.Mount)
 	if w.source != w.Real {
@@ -22,6 +24,8 @@ func (w *Workspace) ToBackend(params acp.Object) acp.Object {
 	return params
 }
 
+// ToClient is the inverse of ToBackend: it rewrites mount paths back to real workspace paths
+// so temporary overlay paths never leak into the client UI.
 func (w *Workspace) ToClient(params acp.Object) acp.Object {
 	params = mapObject(params, w.Mount, w.Real)
 	if w.source != w.Real && w.source != "" {
@@ -30,11 +34,9 @@ func (w *Workspace) ToClient(params acp.Object) acp.Object {
 	return params
 }
 
-// mapObject rewrites every occurrence of from with to, in any nested
-// object/array/string. Unlike the previous whitelist (cwd/path/uri/text
-// only, prompt/update/... recursion only), this keeps mcpServers args,
-// plan entries, toolCall titles and other string fields from leaking
-// the Mount path to the client (or the Real path to the backend).
+// mapObject recursively walks nested objects, arrays, and strings to replace every occurrence of from with to.
+// Walking the entire JSON tree (rather than only whitelisted fields like cwd/path/uri/text) ensures
+// paths inside mcpServers args, plan entries, and toolCall titles are also rewritten consistently.
 func mapObject(params acp.Object, from, to string) acp.Object {
 	if params == nil {
 		return nil
@@ -92,8 +94,7 @@ func mapString(s, from, to string) (string, bool) {
 	if rel, ok := Relative(from, s); ok {
 		return filepath.Join(to, rel), true
 	}
-	// file://localhost/... enters the same branch: url.Parse puts the
-	// path in uri.Path regardless of the host.
+	// file://localhost/... takes this branch too: url.Parse places the path in uri.Path regardless of host.
 	if uri, err := url.Parse(s); err == nil && uri.Scheme == "file" {
 		if rel, ok := Relative(from, uri.Path); ok {
 			uri.Path, uri.RawPath = filepath.Join(to, rel), ""
@@ -120,18 +121,17 @@ func (w *Workspace) clientTargets() []string {
 	return targets
 }
 
-// RewriteText maps mount and source paths in a streamed text chunk back to Real.
-// When final is false, any trailing suffix that may begin a target path (or an
-// exact target awaiting its path-end boundary) is withheld in tail until the
-// next chunk or flush. prev provides a short lookbehind of already-emitted text
-// so file:// prefixes split across chunks are still recognized.
+// RewriteText rewrites mount and source paths in streaming text chunks back to real paths.
+// When final is false, a trailing suffix that could prefix a target path is held in tail until the next chunk or flush
+// so paths split across chunk boundaries are still recognized. prev holds a short lookbehind for split file:// prefixes.
 func (w *Workspace) RewriteText(prev, text string, final bool) (visible, tail string) {
 	return rewriteStreamingText(prev, text, w.clientTargets(), w.Real, final)
 }
 
 const LookbehindLimit = len("file://localhost")
 
-// NextLookbehind appends emitted text to prev and trims to LookbehindLimit.
+// NextLookbehind appends emitted text to prev and trims it to LookbehindLimit,
+// retaining just enough context to recognize prefixes such as file://localhost.
 func NextLookbehind(prev, emitted string) string {
 	combined := prev + emitted
 	if len(combined) <= LookbehindLimit {
@@ -209,13 +209,10 @@ func rewriteStreamingText(prev, text string, targets []string, to string, final 
 	return out.String(), text[max(end, written):]
 }
 
-// replaceEmbedded swaps full-path occurrences only: the character
-// before from must not be a path character (letters/digits//_-.,
-// except a file:// or file://localhost prefix), and the character
-// after from must be /, the end, or a non-path character such as a
-// quote, backtick, semicolon or whitespace. That maps backtick-quoted
-// and punctuated paths the old regex missed, without touching
-// sibling names like /a/b-evil.
+// replaceEmbedded replaces only complete path occurrences rather than arbitrary substrings.
+// The preceding rune cannot be a path character (letters, digits, /, _, -, .), except after file:// or file://localhost;
+// the following rune must be /, end of string, or punctuation/whitespace such as quotes, backticks, or semicolons.
+// This handles backtick- and punctuation-wrapped paths without corrupting sibling names like /a/b-evil.
 func replaceEmbedded(s, from, to string) string {
 	visible, _ := rewriteStreamingText("", s, []string{from}, to, true)
 	return visible
@@ -251,7 +248,9 @@ func isPathChar(c byte) bool {
 		c == '/' || c == '_' || c == '-' || c == '.'
 }
 
-// FileRequest keeps backend-native ACP file writes in the same view as shell writes.
+// FileRequest handles backend-initiated ACP file read/write callbacks.
+// Paths are confined inside the overlay mount so file-tool edits land in the same isolated workspace as shell edits;
+// symlinks, binary files, and text files larger than 8 MiB are rejected.
 func (w *Workspace) FileRequest(method string, params acp.Object) (any, error) {
 	params = w.ToBackend(params)
 	rel, ok := Relative(w.Mount, acp.Decode[string](params["path"]))

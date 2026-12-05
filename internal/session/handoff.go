@@ -70,6 +70,9 @@ func (t *promptTurn) capture(b *connection, text string) {
 	}
 }
 
+// handoffText builds the quoted context passed to a newly selected backend.
+// It includes only turns the target backend has not seen yet (tracked by s.Native[b.spec.ID].Seen),
+// scanning backward from the newest turn within maxHandoffText and truncating older turns if exceeded.
 func (s *session) handoffText(b *connection) string {
 	seen := s.Native[b.spec.ID].Seen
 	start := len(s.Turns)

@@ -14,8 +14,9 @@ import (
 	"github.com/jiamadi/acpcli/internal/review"
 )
 
-// promptTurn tracks cancellation from request acceptance through backend
-// dispatch. Cancellation can run while the session operation lock is held.
+// promptTurn tracks a prompt from acceptance through backend dispatch.
+// Cancellation must work independently of the session op lock: the backend may be waiting on a client callback
+// while holding op, yet clicking cancel must deliver session/cancel to the backend immediately.
 type promptTurn struct {
 	mu         sync.Mutex
 	pending    bool

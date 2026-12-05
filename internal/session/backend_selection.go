@@ -9,7 +9,8 @@ import (
 	"github.com/jiamadi/acpcli/internal/backend"
 )
 
-// Selection and process ownership are serialized by the session operation lock.
+// Backend selection and ownership are serialized by the session op lock to prevent concurrent switches.
+// The warm map retains recently used backend connections so switching models back and forth avoids restarting processes.
 func (s *session) selectBackend(spec *backend.Definition, init acp.Object) (acp.Object, *acp.Error) {
 	b := s.warm[spec.ID]
 	if s.backend != nil && s.backend.spec.ID == spec.ID {

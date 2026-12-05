@@ -18,9 +18,10 @@ import (
 	"github.com/jiamadi/acpcli/internal/session"
 )
 
-// ServeBackends assembles every configured backend behind one shared ACP
-// service: one pooled process per backend, optional prewarming, and a
-// session router per client connection.
+// ServeBackends assembles all configured backends into a shared ACP service.
+// Each backend gets a shared process pool with optional prewarming, and each client connection gets its own session router.
+// Note that Review mode uses unpooled definitions: tool process cwds must live inside each session's mount,
+// and a shared process cannot provide separate cwds per session.
 func ServeBackends(ctx context.Context, socket string, store session.Store, defaultBackend, prewarm, approval string, options session.Options) error {
 	if options.Review {
 		if err := review.Check(); err != nil {
@@ -85,7 +86,8 @@ func ServeBackends(ctx context.Context, socket string, store session.Store, defa
 			if err := review.Check(); err != nil {
 				return err
 			}
-			// Review tools must inherit the overlay as their process cwd.
+			// In Review mode the backend process must run directly with the overlay mount as its cwd
+			// so shell and file tools see the isolated workspace, which precludes using the shared pool.
 			selected = definitions
 		}
 		return session.Serve(ctx, in, conn, selected, backendID, store, settings)

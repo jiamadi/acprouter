@@ -48,10 +48,9 @@ func ReplyMessage(id, result json.RawMessage, err *Error) Message {
 	return Message{ID: id, Result: result, Error: err}
 }
 
-// AutoApproveResult builds a selected/allow reply for a
-// session/request_permission params payload. It reports false when the
-// backend offered no allow-kind option, so callers can fall back to
-// forwarding the request to the client instead of guessing.
+// AutoApproveResult builds a selected/allow response for session/request_permission.
+// It returns false when the backend offers no option whose kind starts with allow;
+// callers should forward such requests to the client instead of guessing an optionId.
 func AutoApproveResult(params json.RawMessage) (json.RawMessage, bool) {
 	options := Decode[[]Object](Decode[Object](params)["options"])
 	for _, option := range options {

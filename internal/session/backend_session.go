@@ -145,9 +145,9 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 	return b, result, nil
 }
 
-// applyApprovalMode pushes the backend's configured approval mode before the
-// client sees the session. A backend that does not offer that mode keeps
-// running; auto-reply still covers permission requests when the level says so.
+// applyApprovalMode sends the configured approval mode to the backend before the client sees the session.
+// Unknown modes are logged without failing startup; when auto-approval is enabled,
+// subsequent session/request_permission calls are still answered directly by the router.
 func (s *session) applyApprovalMode(b *connection, result acp.Object) acp.Object {
 	mode := b.spec.Approval.Mode
 	if mode == "" {

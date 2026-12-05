@@ -18,8 +18,8 @@ type session struct {
 	router *router
 	id     string
 	params acp.Object
-	// op serializes attachment changes and requests. The turn has its own
-	// lock so cancellation can arrive while a request holds op.
+	// op serializes backend switches and session requests.
+	// Turns hold turn.mu separately so cancellation reaches the backend immediately even while op is held.
 	op      sync.Mutex
 	backend *connection
 	warm    map[string]*connection

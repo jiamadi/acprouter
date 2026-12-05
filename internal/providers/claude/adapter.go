@@ -2,7 +2,7 @@ package claude
 
 import "github.com/jiamadi/acpcli/internal/backend"
 
-// Definition describes the Claude Code ACP entry point.
+// Definition describes Claude Code's ACP entry point, default command, and session modes per approval level.
 func Definition() backend.Definition {
 	return backend.Definition{
 		ID: "claude", Name: "Claude Code", Command: []string{"claude-agent-acp"},

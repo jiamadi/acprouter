@@ -84,8 +84,8 @@ func (store Store) List() ([]sessionRecord, error) {
 	return records, nil
 }
 
-// lock keeps a second frontend from committing changes to the same registry
-// record while the first owns it, even when no native backend is attached.
+// lock uses flock to guard a session record against concurrent writes from multiple frontends.
+// The lock is kept even without an active backend connection because turn indices and handoff state are shared state.
 func (store Store) lock(id string) (func(), error) {
 	if store == "" {
 		return func() {}, nil

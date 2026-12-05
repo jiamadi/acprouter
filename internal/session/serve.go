@@ -58,12 +58,14 @@ type Options struct {
 	Review           bool
 	KeepBackendsWarm bool
 	Archive          bool
-	// HideTools lists ACP tool kinds whose tool calls are not shown to the client.
+	// HideTools lists ACP tool kinds hidden from the client.
+	// Hidden tool calls do not create tool cards unless they later require user approval, in which case the card is revealed first.
 	HideTools    []string
 	ModelCatalog func(string) json.RawMessage
 }
 
-// Serve runs one ACP client connection and owns its live session attachments.
+// Serve drives one ACP client connection and owns all active sessions on that connection.
+// On client disconnect it waits for in-flight requests to finish before closing backends and releasing session locks.
 func Serve(ctx context.Context, in io.Reader, out io.Writer, definitions []backend.Definition, defaultID string, store Store, options Options) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

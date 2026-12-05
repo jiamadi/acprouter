@@ -14,8 +14,8 @@ import (
 	"github.com/jiamadi/acpcli/internal/providers/workbuddy"
 )
 
-// Configured loads provider commands and applies approval.
-// An empty approval spec selects full (全部授权) for every backend.
+// Configured loads per-backend command overrides and applies the unified approval policy.
+// Overrides come from ACPCLI_<BACKEND_ID>_COMMAND (JSON array); an empty approval spec defaults all backends to full.
 func Configured(approval string) ([]backend.Definition, error) {
 	list := []backend.Definition{claude.Definition(), codex.Definition(), cursor.Definition(), antigravity.Definition(), workbuddy.Definition()}
 

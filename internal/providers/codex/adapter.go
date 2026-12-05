@@ -11,7 +11,8 @@ import (
 	"github.com/jiamadi/acpcli/internal/backend"
 )
 
-// Definition uses the Go ACP adapter and the user's installed Codex.
+// Definition uses the embedded Go ACP adapter, reusing the local Codex installation and login.
+// Command is left empty so backend.Start runs the in-process adapter branch.
 func Definition() backend.Definition {
 	return backend.Definition{
 		ID: "codex", Name: "Codex", Run: serve,

@@ -10,7 +10,8 @@ import (
 
 func (s *session) fromBackend(b *connection, msg acp.Message) {
 	if len(msg.ID) != 0 {
-		// A backend can wait on a client callback while the prompt is in flight.
+		// Backends may call back to the client mid-prompt (permission prompts, file I/O, etc.).
+		// Dispatch these on a separate goroutine so the backend read loop never deadlocks.
 		go func() {
 			params := acp.Decode[acp.Object](msg.Params)
 			if id := acp.Decode[string](params["sessionId"]); id != "" {
@@ -57,8 +58,8 @@ func (s *session) fromBackend(b *connection, msg acp.Message) {
 				}
 			}
 			if msg.Method == "session/request_permission" {
-				// A hidden tool call that still needs the user gets its card back
-				// first, so the prompt is not detached from what it asks about.
+				// If a hidden tool requires user permission, reveal its original tool card first
+				// so the permission dialog has context for what the user is approving.
 				id := acp.Decode[string](acp.Decode[acp.Object](acp.Decode[acp.Object](msg.Params)["toolCall"])["toolCallId"])
 				b.mu.Lock()
 				initial, revealed := b.tools.reveal(id)
@@ -113,7 +114,8 @@ func (s *session) fromBackend(b *connection, msg acp.Message) {
 	_ = s.router.front.Send(msg)
 }
 
-// recordUpdate captures the same text that is forwarded after Review rewriting.
+// recordUpdate captures the text actually sent to the client after Review rewriting
+// so archives and handoff summaries match what the user saw without leaking overlay mount paths.
 func (s *session) recordUpdate(b *connection, msg acp.Message) {
 	if !s.router.options.Archive && s.router.options.ModelCatalog == nil {
 		return
@@ -148,7 +150,8 @@ func (s *session) update(b *connection, msg acp.Message) acp.Message {
 		case "current_model_update":
 			prefixModel(update, "currentModelId", b.spec.ID)
 		case "session_info_update":
-			// Backends can derive a title from the prompt we marked for history.
+			// The backend may derive a session title from our turn-marked prompt;
+			// replace it with the real user text so internal markers never leak into session titles.
 			if strings.HasPrefix(acp.Decode[string](update["title"]), s.markerPrefix()) {
 				if title := s.promptTitle.Load(); title != nil {
 					update["title"] = acp.Raw(*title)
@@ -170,8 +173,9 @@ func (s *session) update(b *connection, msg acp.Message) acp.Message {
 	return msg
 }
 
-// Send the result before initial updates, while allowing a request that arrives
-// immediately after the result to acquire the session lock.
+// Send the RPC reply first, followed by updates buffered during setup.
+// The release callback unlocks the session op mutex under the write lock before writing,
+// so a subsequent request can acquire op right away without interleaving into this batch.
 func (s *session) reply(id, result json.RawMessage, err *acp.Error, publish bool, extra ...acp.Message) {
 	replay := s.historyReplay
 	var updates []acp.Message

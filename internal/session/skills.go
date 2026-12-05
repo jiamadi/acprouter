@@ -9,6 +9,9 @@ import (
 	"github.com/jiamadi/acpcli/internal/acp"
 )
 
+// commandList aggregates the slash commands exposed to the client.
+// Workspace skills come first, followed by native backend commands with any leading $ stripped
+// because ACP clients display /name. Duplicate names keep the first occurrence.
 func (s *session) commandList(b *connection) []acp.Object {
 	commands := make([]acp.Object, 0)
 	names := make(map[string]bool)
@@ -41,6 +44,9 @@ func (s *session) commandList(b *connection) []acp.Object {
 	return commands
 }
 
+// expandSkill attempts to expand a leading slash command in the prompt into a skill body.
+// It checks the workspace skill catalog first, then falls back to backend $name rewriting.
+// Note: only the first text block is inspected, and scanning stops once one text block is handled.
 func (s *session) expandSkill(b *connection, params acp.Object) {
 	prompt := acp.Decode[[]json.RawMessage](params["prompt"])
 	for i, block := range prompt {
@@ -62,8 +68,9 @@ func (s *session) expandSkill(b *connection, params acp.Object) {
 	}
 }
 
-// The Codex adapter advertises dollar-prefixed skills and expects the
-// dollar-prefixed mention in prompt text. ACP clients see a slash command.
+// The Codex adapter advertises skills prefixed with $ and expects prompts to invoke them with $.
+// ACP clients only understand slash commands, so $ is stripped on publish and restored when receiving /name.
+// Note: this only handles "/name"; "/$name" or "$name" for local skills does not match.
 func (b *connection) nativeSkillPrompt(text string) (string, bool) {
 	command, ok := strings.CutPrefix(text, "/")
 	if !ok {

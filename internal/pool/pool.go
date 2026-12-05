@@ -27,20 +27,24 @@ func New(ctx context.Context, definition backend.Definition, cwd string) *Pool {
 	return &Pool{ctx: ctx, backend: definition, cwd: cwd}
 }
 
+// Definition returns a pooled backend definition: callers see a normal ACP backend,
+// while connections actually share one process. Review mode bypasses this wrapper.
 func (p *Pool) Definition() backend.Definition {
 	return backend.Definition{ID: p.backend.ID, Name: p.backend.Name, Run: p.serve, Approval: p.backend.Approval}
 }
 
 func (p *Pool) Wait() { p.workers.Wait() }
 
-// A single shared connection cannot advertise capabilities that only some
-// of its clients implement. Use ACP's baseline, including core approvals.
+// Shared connections may only advertise baseline capabilities supported by all clients;
+// exposing client-specific capabilities would cause other clients to receive requests they cannot handle.
 var initialize = acp.Raw(map[string]any{
 	"protocolVersion":    1,
 	"clientInfo":         map[string]string{"name": "acpcli", "title": "acpcli daemon", "version": "0.1.0"},
 	"clientCapabilities": map[string]any{},
 })
 
+// get returns the shared process, starting it and waiting for initialize when needed.
+// If a previous process is exiting, get waits until it finishes before starting a replacement to avoid duplicate launches.
 func (p *Pool) get(ctx context.Context) (*shared, *acp.Error) {
 	for {
 		p.mu.Lock()
@@ -87,7 +91,7 @@ func (p *Pool) get(ctx context.Context) (*shared, *acp.Error) {
 				return nil, acp.Failure(-32603, ctx.Err().Error())
 			}
 		}
-		// Reap the old instance before allowing its replacement to start.
+		// The previous process may still be shutting down: wait until it exits before launching a replacement.
 		select {
 		case <-group.stopped:
 		case <-ctx.Done():
@@ -96,6 +100,8 @@ func (p *Pool) get(ctx context.Context) (*shared, *acp.Error) {
 	}
 }
 
+// serve exposes a synthetic ACP endpoint for each pooled client.
+// initialize returns the shared process's hello directly; subsequent messages dispatch into shared as notifications or requests.
 func (p *Pool) serve(ctx context.Context, _ string, reader io.Reader, writer io.Writer) error {
 	a := &attachment{peer: acp.NewPeer(reader, writer), updates: make(chan []acp.Message, 128)}
 	a.ctx, a.cancel = context.WithCancel(ctx)

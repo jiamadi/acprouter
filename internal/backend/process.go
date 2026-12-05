@@ -20,9 +20,10 @@ const (
 	ApprovalFull = "full"
 )
 
-// Approval is how one backend applies an acpcli approval level.
-// Args are appended to Command. Mode is sent with session/set_config_option.
-// Auto answers session/request_permission without showing it to the client.
+// Approval describes how a backend enforces an acpcli approval level.
+// Args are appended to the launch command; Mode is sent via session/set_config_option;
+// Auto lets the router answer session/request_permission directly instead of prompting the client.
+// Backends may use any combination of these mechanisms depending on what they support.
 type Approval struct {
 	Level string
 	Args  []string
@@ -38,7 +39,8 @@ type Definition struct {
 	Approval  Approval
 }
 
-// Process owns one adapter runtime and its ACP transport.
+// Process holds a running adapter environment and its ACP transport channel.
+// Close is idempotent: it cancels the context, stops the process, and closes the pipes so blocked reads/writes unblock.
 type Process struct {
 	Peer      *acp.Peer
 	Context   context.Context
@@ -70,6 +72,9 @@ func (p *Process) Serve(handle func(acp.Message)) error {
 	return err
 }
 
+// Start launches an adapter according to Definition.
+// When Command is non-empty it spawns an external child process; otherwise startEmbedded runs an in-process Go adapter.
+// cwd is cleaned into an absolute path because Review mode relies on it for the tool workspace.
 func Start(ctx context.Context, cwd string, b *Definition) (*Process, error) {
 	if len(b.Command) == 0 && b.Run != nil {
 		return startEmbedded(ctx, filepath.Clean(cwd), b), nil
@@ -101,8 +106,8 @@ func Start(ctx context.Context, cwd string, b *Definition) (*Process, error) {
 	return &Process{Peer: acp.NewPeer(stdout, stdin), Context: ctx, cancel: cancel, stop: func() { _ = cmd.Process.Kill() }, wait: cmd.Wait, stdin: stdin, stdout: stdout}, nil
 }
 
-// startEmbedded binds the same ACP peer to an in-process adapter. Closing the
-// transport releases blocked readers and writers before Serve waits for cleanup.
+// startEmbedded connects an ACP Peer to an in-process adapter over net.Pipe.
+// Closing the pipe unblocks reads/writes first, and Serve then waits for the adapter's cleanup to finish.
 func startEmbedded(ctx context.Context, cwd string, b *Definition) *Process {
 	ctx, cancel := context.WithCancel(ctx)
 	client, server := net.Pipe()

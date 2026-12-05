@@ -26,10 +26,14 @@ type Workspace struct {
 	done        chan struct{}
 	reapErr     error
 
-	// Only the turn handler accesses this set.
+	// refresh tracks files that must be synced back into the mount from a previous turn.
+	// Accessed only on the turn-handling path, so no lock is needed.
 	refresh map[string]bool
 }
 
+// Check verifies the environment prerequisites before enabling Review mode:
+// Linux is required, fuse-overlayfs and fusermount3 must be in PATH, and /dev/fuse must be accessible.
+// Checked at daemon startup and again on every connection that enables Review.
 func Check() error {
 	if runtime.GOOS != "linux" {
 		return errors.New("acprouter review workspaces require Linux")
@@ -46,13 +50,15 @@ func Check() error {
 	return device.Close()
 }
 
+// Open creates a one-off overlay mount for the given workspace.
+// The real directory acts as lowerdir, while upper/work live in a temporary directory so agent writes stay in upper.
 func Open(ctx context.Context, cwd string) (*Workspace, error) {
 	return openWorkspace(ctx, cwd, "")
 }
 
-// OpenKeyed mounts an isolated workspace at a deterministic path for key when
-// no live workspace currently holds that key, falling back to a unique temp
-// directory otherwise.
+// OpenKeyed creates an isolated workspace at a deterministic path derived from key.
+// If no active workspace holds that key, it reuses the hashed directory;
+// otherwise it falls back to a random temporary directory so two sessions never collide on the same mount point.
 func OpenKeyed(ctx context.Context, cwd, key string) (*Workspace, error) {
 	return openWorkspace(ctx, cwd, key)
 }
@@ -181,7 +187,8 @@ func (w *Workspace) Close() error {
 		_ = exec.CommandContext(ctx, w.unmount, "-uz", w.Mount).Run()
 		_ = w.process.Process.Kill()
 		<-w.done
-		// Remove the overlay only after the mountpoint is back on its parent filesystem.
+		// Wait until the mount point returns to the parent filesystem before removing the overlay directory,
+		// otherwise removing an active mount leaves behind an uncleaned mount point.
 		parent, err := os.Stat(filepath.Dir(w.Mount))
 		current, statErr := os.Stat(w.Mount)
 		if err != nil || statErr != nil || !sameDevice(parent, current) {
@@ -209,7 +216,8 @@ func excluded(path string) bool {
 	return false
 }
 
-// regular rejects symlinks and special files, including in parent components.
+// regular accepts only regular files and walks each parent component
+// to reject symlinks or special files that could escape the mount boundary.
 func regular(root, rel string) (fs.FileInfo, error) {
 	path := root
 	parts := strings.Split(rel, string(filepath.Separator))

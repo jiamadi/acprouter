@@ -13,6 +13,9 @@ import (
 
 var skillName = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
+// Load scans skill directories under <cwd>/.claude/skills.
+// Each directory name becomes a slash command name and must contain a valid SKILL.md.
+// Returns an empty catalog if the directory does not exist; does not scan ~/.agents/skills or other locations.
 func Load(cwd string) Catalog {
 	root := filepath.Join(cwd, ".claude", "skills")
 	entries, err := os.ReadDir(root)
@@ -65,7 +68,8 @@ func parseSkill(name, path string, data []byte) (skill, bool) {
 		return skill{}, false
 	}
 	body := strings.TrimSpace(string(bytes.Join(lines[end+1:], []byte("\n"))))
-	// Keep Claude-specific execution semantics with its native loader.
+	// Skills with Claude-specific execution metadata are left to the backend's native loader:
+	// this router only performs plain text expansion and cannot enforce hooks, context, or allowed-tools.
 	if metadata.Context.Kind != 0 || metadata.Hooks.Kind != 0 || metadata.AllowedTools.Kind != 0 ||
 		metadata.Model.Kind != 0 || metadata.Agent.Kind != 0 || strings.Contains(body, "!`") {
 		return skill{}, false

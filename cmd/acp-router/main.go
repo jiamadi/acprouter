@@ -15,8 +15,8 @@ import (
 )
 
 func main() {
-	// 命令行入口：全局 flag 与子命令统一在 newCommand 里装配。
-	// 顶层启动失败直接用 Fatal 退出，便于 Zed 等调用方通过退出码发现配置错误。
+	// CLI entry point: global flags and subcommands are wired in newCommand.
+	// Top-level startup failures exit with Fatal so callers like Zed detect config errors via exit status.
 	log.SetFlags(0)
 	if err := newCommand().Run(context.Background(), compatibleArgs(os.Args)); err != nil {
 		log.Fatal(err)
@@ -114,8 +114,8 @@ func openStore(dir string) (session.Store, error) {
 	return session.Store(dir), nil
 }
 
-// compatibleArgs 兼容旧版 Zed 设置里使用的单横线 flag（例如 -backend）。
-// 这里只做等价改写，不改变参数含义；遇到 -- 之后停止处理。
+// compatibleArgs accepts single-dash flags used in legacy Zed settings (such as -backend).
+// It rewrites flags equivalently without changing semantics and stops after --.
 func compatibleArgs(args []string) []string {
 	result := append([]string(nil), args...)
 	for i := 1; i < len(result); i++ {

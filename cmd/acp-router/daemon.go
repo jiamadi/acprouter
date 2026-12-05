@@ -21,9 +21,9 @@ func socketPath(command *cli.Command, store session.Store) string {
 	return filepath.Join(filepath.Dir(string(store)), "daemon.sock")
 }
 
-// serveDaemon 启动常驻服务。
-// 这里把命令行参数翻译成 daemon 层的配置：socket 路径、审批解析、历史模式
-// 和 Session Options，然后交给 daemon.ServeBackends。
+// serveDaemon starts the background daemon service.
+// It translates CLI flags into daemon configuration: socket path, approval spec,
+// history mode, and session options, then hands off to daemon.ServeBackends.
 func serveDaemon(ctx context.Context, command *cli.Command) error {
 	if err := checkArguments(command); err != nil {
 		return err
@@ -51,8 +51,8 @@ func serveDaemon(ctx context.Context, command *cli.Command) error {
 	return daemon.ServeBackends(ctx, socketPath(command, store), store, defaultBackend, command.String("prewarm"), approval, session.Options{Review: command.Bool("review"), Archive: archive})
 }
 
-// connectClient 作为客户端桥接进程，建立 stdio 到 daemon 的连接。
-// 只有显式设置过的选项才写进 ClientOptions，未设置的字段留给 daemon 默认值。
+// connectClient runs as the client stdio bridge to the daemon.
+// Only explicitly set options are written into ClientOptions; unset fields fall back to daemon defaults.
 func connectClient(ctx context.Context, command *cli.Command) error {
 	if err := checkArguments(command); err != nil {
 		return err

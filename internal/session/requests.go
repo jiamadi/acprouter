@@ -9,6 +9,10 @@ import (
 	"github.com/jiamadi/acpcli/internal/acp"
 )
 
+// request dispatches session-scoped requests by method name.
+// Special methods (close, replace_backend, unified model, backend switch, prompt) are handled here;
+// other methods strip model ID prefixes before forwarding to the backend and sync any returned config options.
+// publish indicates whether commands/config updates should be republished after the call completes.
 func (s *session) request(method string, params, init acp.Object) (response json.RawMessage, err *acp.Error, publish bool) {
 	if method == "session/close" {
 		s.closeBackends()

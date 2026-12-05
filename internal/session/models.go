@@ -60,7 +60,8 @@ func (s *session) unifiedOptions(active string, native []acp.Object) []acp.Objec
 			models = append(models, item)
 		}
 	}
-	// Keep the current model first-class even if an adapter omits it from its catalog.
+	// Keep the active model as a first-class option even if an adapter omits it from its catalog,
+	// so the client never sees a currentValue missing from options.
 	if current == "" && len(models) != 0 {
 		current = acp.Decode[string](models[0]["value"])
 	}

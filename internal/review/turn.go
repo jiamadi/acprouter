@@ -50,13 +50,16 @@ func same(a, b fs.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
 }
 
+// Begin captures baseline snapshots of the real workspace, upper dir, and both .git trees before a turn starts.
+// At turn end these snapshots determine which files the agent changed and whether the real workspace changed concurrently.
 func (w *Workspace) Begin() (*Turn, error) {
 	for rel := range w.refresh {
 		if err := w.refreshFile(rel); err != nil {
 			return nil, fmt.Errorf("refresh %s: %w", rel, err)
 		}
 	}
-	// WalkDir does not follow a symlink passed as the root.
+	// Pass w.source (the symlink-resolved real path) explicitly:
+	// WalkDir does not follow a symlink passed as its root argument.
 	real, err := snapshot(w.source, false)
 	if err != nil {
 		return nil, err
@@ -115,9 +118,14 @@ func (w *Workspace) refreshFile(rel string) error {
 	return os.Chmod(path, real.Mode().Perm())
 }
 
-// Serialize the on-disk baseline check and replay across review sessions in this router.
+// replayMu serializes disk baseline checks and writebacks across Review sessions
+// so two sessions writing back to the same real workspace never mistake each other's changes for conflicts.
 var replayMu sync.Mutex
 
+// Finish collects changes after a turn ends.
+// When apply is false it checks for conflicts without writing back;
+// plain text changes are written back via the write callback (ultimately the client's fs/write_text_file),
+// while deletions and renames cannot be applied safely and are exported as a patch for manual review.
 func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error) error {
 	upper, err := snapshot(w.upper, true)
 	if err != nil {
@@ -177,7 +185,8 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 	}
 	text := data
 	if len(data) > MaxTextSize && int64(len(data)) < info.Size() {
-		// The read limit may have split a UTF-8 rune at the end.
+		// The read cap may split a multi-byte UTF-8 rune at the end;
+		// back up to the start of the last complete rune to avoid decoding invalid bytes.
 		end := len(text) - 1
 		for end > 0 && !utf8.RuneStart(text[end]) && len(text)-end < utf8.UTFMax {
 			end--
@@ -215,8 +224,8 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 		if !apply {
 			return nil
 		}
-		// Use the current workspace as the preimage for an explicit review.
-		// Never send a conflicting edit through fs/write_text_file.
+		// The baseline changed externally, so conflicting edits cannot be sent via fs/write_text_file;
+		// export a patch against the current workspace contents for manual review instead.
 		baseline := &Turn{real: map[string]fs.FileInfo{rel: current}}
 		patch, err := w.exportPatch(baseline, nil, []string{rel})
 		if err != nil {

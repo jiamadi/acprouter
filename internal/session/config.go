@@ -33,7 +33,8 @@ func (s *session) options(spec *backend.Definition, native []acp.Object) []acp.O
 	return append(options, native...)
 }
 
-// ACP presents qualified model IDs. Backend calls always use the original IDs.
+// ACP exposes backend-prefixed model IDs (e.g., codex/gpt-5) to the client,
+// while backend calls require the unprefixed ID; nativeModelID strips the prefix.
 func nativeModelID(backend, id string) (string, bool) {
 	value, ok := strings.CutPrefix(id, backend+"/")
 	return value, ok && value != ""
@@ -59,7 +60,8 @@ func namespaceLegacyModels(result acp.Object, backend string) {
 	result["models"] = acp.Raw(models)
 }
 
-// The caller holds the connection mutex, which also orders config updates.
+// Callers must hold the connection mutex, which also serializes the order of config updates.
+// Model option values are prefixed with the backend ID before being exposed to the client.
 func (b *connection) configOptions(options []acp.Object) []acp.Object {
 	b.modelOptions = make(map[string]bool)
 	for _, option := range options {
@@ -85,7 +87,8 @@ func (b *connection) configOptions(options []acp.Object) []acp.Object {
 
 const backendConfig = "acpcli/backend"
 
-// nativeConfigValue translates a qualified model back to the active backend's ID.
+// nativeConfigValue strips the backend prefix from model IDs back to the backend's native ID.
+// If a model-category change lacks the active backend's prefix, it returns an invalid-params error.
 func (b *connection) nativeConfigValue(method string, params acp.Object) *acp.Error {
 	if method == "session/set_model" || method == "session/set_config_option" {
 		key := "modelId"
@@ -106,8 +109,8 @@ func (b *connection) nativeConfigValue(method string, params acp.Object) *acp.Er
 	return nil
 }
 
-// snapshotConfig converts native options and retains the current client-facing copy.
-// The caller holds b.mu.
+// snapshotConfig translates raw backend options into client-facing options and saves the current snapshot.
+// Callers must hold b.mu so nativeConfig and configSnapshot stay consistent.
 func (s *session) snapshotConfig(b *connection, native json.RawMessage) json.RawMessage {
 	b.nativeConfig = native
 	b.configSnapshot = acp.Raw(s.options(b.spec, b.configOptions(acp.Decode[[]acp.Object](native))))

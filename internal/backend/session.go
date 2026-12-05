@@ -8,8 +8,10 @@ import (
 	"github.com/jiamadi/acpcli/internal/acp"
 )
 
-// OpenSession negotiates ACP v1 and opens one native session. beforeReplay
-// prepares the caller to receive history updates before session/load returns.
+// OpenSession negotiates ACP v1 and opens a native session.
+// It calls session/new when resumeID is empty, or checks loadSession capability and calls session/load.
+// beforeReplay runs before session/load returns so the caller can switch into replay-collecting mode
+// and avoid dropping history updates pushed before the response arrives.
 func (p *Process) OpenSession(init, params acp.Object, resumeID string, beforeReplay func()) (acp.Object, string, *acp.Error) {
 	ctx, cancel := context.WithTimeout(p.Context, 30*time.Second)
 	defer cancel()

@@ -59,8 +59,9 @@ func (c reviewChunk) withText(text string) acp.Message {
 	return msg
 }
 
-// reviewStream buffers trailing path-prefix fragments across streamed review
-// text chunks so Mount/source paths split across chunks are rewritten to Real.
+// reviewStream buffers trailing fragments across streaming text chunks that may start an overlay path.
+// Because backend output is split arbitrarily across chunks, a path split across boundaries
+// can only be recognized and rewritten back to the real path once the next chunk arrives.
 type reviewStream struct {
 	session *session
 	conn    *connection

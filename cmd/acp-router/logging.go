@@ -7,7 +7,8 @@ import (
 	"path/filepath"
 )
 
-// Locate the project log from the binary so the Zed workspace is irrelevant.
+// openACPLog derives the project log directory from the executable path instead of Zed's current workspace.
+// Because daemon and connect may be launched from different cwds, logs always go to logs/acpcli.log under the repository root.
 func openACPLog() (*os.File, error) {
 	executable, err := os.Executable()
 	if err != nil {

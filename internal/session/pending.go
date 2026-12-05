@@ -61,6 +61,10 @@ func (s *session) syncActiveConfig(backendID string, snapshot json.RawMessage, m
 	s.stateMu.Unlock()
 }
 
+// tryDeferOption queues configuration changes while the session is busy.
+// It validates parameters first (rejecting unknown models/backends or invalid prefixes immediately),
+// deduplicates queued entries by option key, and returns an optimistic snapshot for immediate UI feedback.
+// Returning true means the request has already been handled.
 func (s *session) tryDeferOption(id json.RawMessage, method string, params acp.Object) bool {
 	turnPending := s.turn.isPending()
 
@@ -204,6 +208,9 @@ func applyOptimisticOption(options []acp.Object, item pendingOption, unified boo
 	}
 }
 
+// finishPending applies queued configuration changes after the current operation completes.
+// When allowApply is false (for example after a connection failure), it drains the queue without applying.
+// After applying, it emits a final config_option_update so the client reconciles from the optimistic value to the real one.
 func (s *session) finishPending(init acp.Object, allowApply bool) (bool, []acp.Message) {
 	var publish bool
 	var appliedAny bool

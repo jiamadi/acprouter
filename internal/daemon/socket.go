@@ -14,14 +14,16 @@ import (
 	"sync"
 )
 
-// ClientOptions override the daemon defaults for one ACP connection.
+// ClientOptions holds per-connection overrides against daemon defaults.
+// Pointer fields distinguish unset options (inherit daemon defaults) from explicit overrides.
 type ClientOptions struct {
 	Backend   *string `json:"backend,omitempty"`
 	HideTools *string `json:"hideTools,omitempty"`
 	Review    *bool   `json:"review,omitempty"`
 }
 
-// ACP starts with JSON. An optional NUL-prefixed line carries bridge options.
+// Normal ACP streams start with JSON; connect may prepend a NUL byte and one JSON line
+// to send connection-level overrides. Peek the first byte and only read the header line when it is NUL.
 func readClientOptions(conn io.ReadWriter) (ClientOptions, io.Reader, error) {
 	reader := bufio.NewReader(conn)
 	var options ClientOptions
@@ -37,6 +39,9 @@ func readClientOptions(conn io.ReadWriter) (ClientOptions, io.Reader, error) {
 	return options, reader, err
 }
 
+// Serve listens on a private Unix socket at path.
+// prepare runs before Accept (to prewarm backends); client runs independently for each accepted connection.
+// Socket permissions are restricted to 0600 so other local users cannot connect.
 func Serve(ctx context.Context, path string, prepare func() error, client func(context.Context, io.ReadWriter) error) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return err
@@ -77,6 +82,8 @@ func Serve(ctx context.Context, path string, prepare func() error, client func(c
 	}
 }
 
+// Connect bridges local stdin/stdout to the daemon's Unix socket.
+// When connection-level overrides are set, it writes a NUL byte and one JSON line before forwarding the ACP stream.
 func Connect(ctx context.Context, path string, in io.Reader, out io.Writer, options ClientOptions) error {
 	conn, err := Dial(ctx, path)
 	if err != nil {
@@ -101,7 +108,7 @@ func Connect(ctx context.Context, path string, in io.Reader, out io.Writer, opti
 	return err
 }
 
-// Dial opens the daemon's private Unix socket.
+// Dial connects to the daemon's private Unix socket and wraps errors with the socket path.
 func Dial(ctx context.Context, path string) (*net.UnixConn, error) {
 	dialer := net.Dialer{}
 	conn, err := dialer.DialContext(ctx, "unix", path)

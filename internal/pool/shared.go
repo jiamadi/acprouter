@@ -49,7 +49,8 @@ func (a *attachment) writeUpdates() {
 	}
 }
 
-// Enqueue never lets a stalled client hold up the shared ACP reader.
+// enqueue prevents a slow client from blocking the shared backend read loop.
+// When the update queue fills up, the client is disconnected rather than buffering unboundedly or stalling other sessions.
 func (a *attachment) enqueue(batch ...acp.Message) {
 	select {
 	case <-a.ctx.Done():
@@ -67,13 +68,17 @@ func nativeSessionID(msg acp.Message) string {
 	return acp.Decode[string](acp.Decode[acp.Object](msg.Params)["sessionId"])
 }
 
+// dispatch is the single entry point for all messages from the shared backend.
+// Notifications route via owners[sessionId]; backend callbacks (with id) forward as requests to the owning client.
+// Unowned callbacks immediately fail with -32601 so one client cannot touch another client's session.
 func (g *shared) dispatch(msg acp.Message) {
 	id := nativeSessionID(msg)
 	g.mu.Lock()
 	a := g.owners[id]
 	if a == nil && id != "" && g.opening != nil {
-		// A restore has a known native ID. For a new session, buffer only
-		// startup metadata before the backend assigns the owner.
+		// When resuming, the native ID is known so replay goes to the opening attachment;
+		// when creating a session, the ID is not assigned yet so only startup metadata updates are buffered
+		// and delivered once open receives the sessionId.
 		if g.openingID == id {
 			a = g.opening
 			if msg.ID == nil {
@@ -137,7 +142,8 @@ func (g *shared) request(a *attachment, msg acp.Message, workers *sync.WaitGroup
 		a.enqueue(acp.ReplyMessage(msg.ID, nil, acp.Failure(-32602, "native session is not attached to this client")))
 		return
 	}
-	// Dispatch synchronously so a following cancel cannot overtake the prompt.
+	// Dispatch prompt synchronously so the request reaches the backend before returning;
+	// otherwise an immediately following session/cancel could overtake the prompt and be lost.
 	wait, err := g.process.Peer.Start(msg.Method, msg.Params)
 	if err != nil {
 		a.enqueue(acp.ReplyMessage(msg.ID, nil, err))
@@ -149,6 +155,9 @@ func (g *shared) request(a *attachment, msg acp.Message, workers *sync.WaitGroup
 	})
 }
 
+// open serializes session/new and session/load.
+// Only one session open may run on the shared process at a time, and buffered startup updates
+// are attached once the reply provides the native sessionId.
 func (g *shared) open(a *attachment, msg acp.Message) {
 	select {
 	case g.openSlot <- struct{}{}:
@@ -191,8 +200,8 @@ func (g *shared) open(a *attachment, msg acp.Message) {
 			}
 		}
 	}
-	// Replay and its response occupy one queue entry. Keep them ahead of live
-	// updates without blocking the shared backend reader on a slow client.
+	// Enqueue replay updates together with the session/new/load response as a single batch
+	// so replay is observed before live updates without blocking the backend read loop.
 	a.enqueue(append(updates, acp.ReplyMessage(msg.ID, res, err))...)
 	g.opening, g.openingID = nil, ""
 	g.startup, g.replay = nil, nil
