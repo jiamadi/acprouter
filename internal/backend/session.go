@@ -23,10 +23,12 @@ func (p *Process) OpenSession(init, params acp.Object, resumeID string, beforeRe
 	if acp.Decode[int](initialized["protocolVersion"]) != 1 {
 		return nil, "", acp.Failure(-32603, "backend does not support ACP version 1")
 	}
+	capabilities := acp.Decode[acp.Object](initialized["agentCapabilities"])
+	promptCapabilities := acp.Decode[acp.Object](capabilities["promptCapabilities"])
+	p.EmbeddedContext = acp.Decode[bool](promptCapabilities["embeddedContext"])
 
 	method := "session/new"
 	if resumeID != "" {
-		capabilities := acp.Decode[acp.Object](initialized["agentCapabilities"])
 		if !acp.Decode[bool](capabilities["loadSession"]) {
 			return nil, "", acp.Failure(-32603, "backend does not support session/load")
 		}

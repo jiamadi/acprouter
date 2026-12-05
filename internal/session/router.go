@@ -27,9 +27,10 @@ func (r *router) handle(msg acp.Message) {
 			"agentInfo":       map[string]string{"name": "acpcli", "title": "ACP Router", "version": "0.1.0"},
 			"agentCapabilities": map[string]any{
 				"loadSession": r.store != "",
-				// Forward image blocks verbatim: Codex, Cursor, and Antigravity all accept images.
-				// Keep embeddedContext disabled because Cursor rejects that input type.
-				"promptCapabilities":  map[string]bool{"image": true, "audio": false, "embeddedContext": false},
+				// Forward image blocks verbatim, and advertise embeddedContext so clients send
+				// selected terminal/file text instead of opaque resource_link URIs; backends that
+				// reject embeddedContext (such as Cursor) receive converted text blocks instead.
+				"promptCapabilities":  map[string]bool{"image": true, "audio": false, "embeddedContext": true},
 				"sessionCapabilities": map[string]any{"list": map[string]any{}},
 			},
 			"authMethods": []any{},

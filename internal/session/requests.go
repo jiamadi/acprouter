@@ -77,6 +77,7 @@ func (s *session) request(method string, params, init acp.Object) (response json
 			}
 		}
 		s.expandSkill(b, params)
+		normalizePrompt(b, params)
 		response, err := s.prompt(b, params, userText, original)
 		return response, err, false
 	}
@@ -95,4 +96,29 @@ func (s *session) request(method string, params, init acp.Object) (response json
 		response = acp.Raw(result)
 	}
 	return response, err, false
+}
+
+// normalizePrompt converts embedded resource blocks into plain text blocks when the active
+// backend does not advertise promptCapabilities.embeddedContext (for example, Cursor).
+func normalizePrompt(b *connection, params acp.Object) {
+	if b.embeddedContext {
+		return
+	}
+	blocks := acp.Decode[[]json.RawMessage](params["prompt"])
+	changed := false
+	for i, raw := range blocks {
+		block := acp.Decode[acp.Object](raw)
+		formatted, ok := formatResourceBlock(block)
+		if !ok {
+			continue
+		}
+		blocks[i] = acp.Raw(acp.Object{
+			"type": acp.Raw("text"),
+			"text": acp.Raw(formatted),
+		})
+		changed = true
+	}
+	if changed {
+		params["prompt"] = acp.Raw(blocks)
+	}
 }

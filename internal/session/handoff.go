@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"unicode/utf8"
 
@@ -35,16 +36,55 @@ type handoffState struct {
 	History       []historyTurn            `json:"history,omitempty"`
 }
 
+func formatResourceBlock(block acp.Object) (string, bool) {
+	if acp.Decode[string](block["type"]) != "resource" {
+		return "", false
+	}
+	resource := acp.Decode[acp.Object](block["resource"])
+	if resource == nil {
+		return "", false
+	}
+	uri := acp.Decode[string](resource["uri"])
+	mimeType := acp.Decode[string](resource["mimeType"])
+	if rawText, ok := resource["text"]; ok {
+		body := acp.Decode[string](rawText)
+		if uri != "" {
+			return fmt.Sprintf("[Context: %s]\n%s", uri, body), true
+		}
+		return body, true
+	}
+	if _, ok := resource["blob"]; ok {
+		label := uri
+		if label == "" {
+			label = "embedded binary resource"
+		}
+		if mimeType != "" {
+			return fmt.Sprintf("[Binary context: %s (%s)]", label, mimeType), true
+		}
+		return fmt.Sprintf("[Binary context: %s]", label), true
+	}
+	return "", false
+}
+
 func promptText(raw json.RawMessage) string {
 	var text strings.Builder
 	for _, block := range acp.Decode[[]acp.Object](raw) {
-		if acp.Decode[string](block["type"]) != "text" {
+		var part string
+		switch acp.Decode[string](block["type"]) {
+		case "text":
+			part = acp.Decode[string](block["text"])
+		case "resource":
+			part, _ = formatResourceBlock(block)
+		default:
+			continue
+		}
+		if part == "" {
 			continue
 		}
 		if text.Len() != 0 {
 			text.WriteByte('\n')
 		}
-		text.WriteString(limitText(acp.Decode[string](block["text"]), maxTurnText-text.Len()))
+		text.WriteString(limitText(part, maxTurnText-text.Len()))
 		if text.Len() >= maxTurnText {
 			break
 		}

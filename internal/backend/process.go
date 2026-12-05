@@ -42,14 +42,15 @@ type Definition struct {
 // Process holds a running adapter environment and its ACP transport channel.
 // Close is idempotent: it cancels the context, stops the process, and closes the pipes so blocked reads/writes unblock.
 type Process struct {
-	Peer      *acp.Peer
-	Context   context.Context
-	cancel    context.CancelFunc
-	stop      func()
-	wait      func() error
-	stdin     io.WriteCloser
-	stdout    io.ReadCloser
-	closeOnce sync.Once
+	Peer            *acp.Peer
+	Context         context.Context
+	EmbeddedContext bool
+	cancel          context.CancelFunc
+	stop            func()
+	wait            func() error
+	stdin           io.WriteCloser
+	stdout          io.ReadCloser
+	closeOnce       sync.Once
 }
 
 func (p *Process) Close() {

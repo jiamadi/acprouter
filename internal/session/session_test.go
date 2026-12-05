@@ -889,8 +889,8 @@ func TestRouterACP(t *testing.T) {
 	}
 	hello := call("initialize", map[string]int{"protocolVersion": 1})
 	prompt := acp.Decode[acp.Object](acp.Decode[acp.Object](hello["agentCapabilities"])["promptCapabilities"])
-	if !acp.Decode[bool](prompt["image"]) {
-		t.Fatalf("image input is not advertised: %s", hello["agentCapabilities"])
+	if !acp.Decode[bool](prompt["image"]) || !acp.Decode[bool](prompt["embeddedContext"]) {
+		t.Fatalf("prompt capabilities are not advertised: %s", hello["agentCapabilities"])
 	}
 	for _, backend := range list {
 		res := call("session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
@@ -1139,5 +1139,136 @@ func TestReviewSendsTextChangesToNativeClient(t *testing.T) {
 	}
 	if _, err := wait(ctx); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEmbeddedContextCapabilitiesAndFallback(t *testing.T) {
+	cases := []struct {
+		name            string
+		backendID       string
+		embeddedSupport bool
+		wantTypes       []string
+		wantFirstText   string
+	}{
+		{
+			name:            "unsupported backend converts resource to text",
+			backendID:       "cursor",
+			embeddedSupport: false,
+			wantTypes:       []string{"text", "text", "text", "image"},
+			wantFirstText:   "[Context: zed:///agent/terminal-selection?lines=1]\nmake test",
+		},
+		{
+			name:            "supported backend forwards resource verbatim",
+			backendID:       "codex",
+			embeddedSupport: true,
+			wantTypes:       []string{"resource", "resource", "text", "image"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			routerIn, clientOut := io.Pipe()
+			clientIn, routerOut := io.Pipe()
+			client := acp.NewPeer(clientIn, clientOut)
+
+			received := make(chan []acp.Object, 1)
+			list := []backend.Definition{{
+				ID: tc.backendID, Name: tc.backendID,
+				Run: func(_ context.Context, _ string, r io.Reader, w io.Writer) error {
+					p := acp.NewPeer(r, w)
+					return p.Read(func(msg acp.Message) {
+						switch msg.Method {
+						case "initialize":
+							p.Reply(msg.ID, acp.Raw(map[string]any{
+								"protocolVersion": 1,
+								"agentCapabilities": map[string]any{
+									"promptCapabilities": map[string]bool{
+										"image":           true,
+										"embeddedContext": tc.embeddedSupport,
+									},
+								},
+							}), nil)
+						case "session/new":
+							p.Reply(msg.ID, acp.Raw(map[string]any{"sessionId": "native-" + tc.backendID}), nil)
+						case "session/prompt":
+							params := acp.Decode[acp.Object](msg.Params)
+							received <- acp.Decode[[]acp.Object](params["prompt"])
+							p.Reply(msg.ID, acp.Raw(map[string]string{"stopReason": "end_turn"}), nil)
+						}
+					})
+				},
+			}}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_ = session.Serve(ctx, routerIn, routerOut, list, tc.backendID, session.Store(t.TempDir()), session.Options{})
+			}()
+			defer func() {
+				cancel()
+				_ = clientOut.Close()
+				_ = clientIn.Close()
+				<-done
+			}()
+			go func() { _ = client.Read(func(acp.Message) {}) }()
+
+			call := func(method string, params any) acp.Object {
+				t.Helper()
+				reply, err := client.Call(ctx, method, acp.Raw(params))
+				if err != nil {
+					t.Fatalf("%s: %+v", method, err)
+				}
+				return acp.Decode[acp.Object](reply)
+			}
+
+			hello := call("initialize", map[string]int{"protocolVersion": 1})
+			caps := acp.Decode[acp.Object](acp.Decode[acp.Object](hello["agentCapabilities"])["promptCapabilities"])
+			if !acp.Decode[bool](caps["embeddedContext"]) {
+				t.Fatalf("embeddedContext is not advertised: %s", hello["agentCapabilities"])
+			}
+			sid := acp.Decode[string](call("session/new", map[string]any{"cwd": t.TempDir(), "mcpServers": []any{}})["sessionId"])
+			call("session/prompt", map[string]any{
+				"sessionId": sid,
+				"prompt": []any{
+					map[string]any{
+						"type": "resource",
+						"resource": map[string]string{
+							"uri":      "zed:///agent/terminal-selection?lines=1",
+							"mimeType": "text/plain",
+							"text":     "make test",
+						},
+					},
+					map[string]any{
+						"type": "resource",
+						"resource": map[string]string{
+							"uri":      "file:///tmp/blob.bin",
+							"mimeType": "application/octet-stream",
+							"blob":     "AAEC",
+						},
+					},
+					map[string]any{"type": "text", "text": "explain this"},
+					map[string]any{"type": "image", "mimeType": "image/png", "data": "AA=="},
+				},
+			})
+
+			blocks := <-received
+			if len(blocks) != len(tc.wantTypes) {
+				t.Fatalf("received %d blocks, want %d: %v", len(blocks), len(tc.wantTypes), blocks)
+			}
+			for i, wantType := range tc.wantTypes {
+				if got := acp.Decode[string](blocks[i]["type"]); got != wantType {
+					t.Fatalf("block[%d].type = %q, want %q", i, got, wantType)
+				}
+			}
+			if tc.wantFirstText != "" {
+				if got := acp.Decode[string](blocks[0]["text"]); got != tc.wantFirstText {
+					t.Fatalf("block[0].text = %q, want %q", got, tc.wantFirstText)
+				}
+				if got := acp.Decode[string](blocks[1]["text"]); got != "[Binary context: file:///tmp/blob.bin (application/octet-stream)]" {
+					t.Fatalf("block[1].text = %q", got)
+				}
+			}
+		})
 	}
 }

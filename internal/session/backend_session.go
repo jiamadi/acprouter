@@ -16,16 +16,17 @@ import (
 )
 
 type connection struct {
-	review       *review.Workspace
-	reviewStream *reviewStream
-	reviewUse    sync.RWMutex
-	spec         *backend.Definition
-	peer         *acp.Peer
-	close        func()
-	ctx          context.Context
-	done         chan struct{}
-	nativeID     string
-	tools        *toolFilter // guarded by mu
+	review          *review.Workspace
+	reviewStream    *reviewStream
+	reviewUse       sync.RWMutex
+	spec            *backend.Definition
+	peer            *acp.Peer
+	close           func()
+	ctx             context.Context
+	done            chan struct{}
+	nativeID        string
+	embeddedContext bool
+	tools           *toolFilter // guarded by mu
 
 	mu             sync.Mutex
 	active         bool
@@ -133,6 +134,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 
 	b.mu.Lock()
 	b.nativeID = nativeID
+	b.embeddedContext = process.EmbeddedContext
 	b.suppressReplay = false
 	b.collectReplay = false
 	b.mu.Unlock()
