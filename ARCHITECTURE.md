@@ -59,12 +59,12 @@ Zed（ACP 客户端）
 | 文件 | 职责 |
 | --- | --- |
 | `main.go` | 定义全局 flag 与 `daemon` / `connect` / `session list` 子命令；`compatibleArgs` 兼容历史单横线写法；`openStore` 决定默认会话目录 `~/.config/acpcli/sessions` |
-| `daemon.go` | `socketPath` 推导 socket 位置；`serveDaemon` 汇总审批、历史模式、工具过滤并调用 `daemon.ServeBackends`；`connectDaemon` 生成本连接的覆盖项并调用 `daemon.Connect` |
+| `daemon.go` | `socketPath` 推导 socket 位置；`serveDaemon` 汇总审批、历史模式并调用 `daemon.ServeBackends`；`connectClient` 生成本连接的覆盖项并调用 `daemon.Connect` |
 | `logging.go` | 把日志写到二进制所在项目根目录的 `logs/acpcli.log`，前缀带 PID |
 
-**主要 flag**：`--socket`、`--backend`（默认 `claude`）、`--approval`（默认 `full`）、`--hide-tools`、`--history`（`reference` / `archive`）、`--state-dir`。
+**主要 flag**：`--socket`、`--state-dir`。
 
-**daemon 专属**：`--prewarm`、`--review`；**connect 专属**：`--review`（覆盖 daemon 设置）。
+**daemon 专属**：`--approval`（默认 `full`）、`--history`（`reference` / `archive`）、`--prewarm`、`--review`；**connect 专属**：`--backend`（默认 `claude`）、`--hide-tools`、`--review`（覆盖 daemon 设置）。
 
 ### 3.2 `internal/acp/` — ACP 协议与 Peer
 

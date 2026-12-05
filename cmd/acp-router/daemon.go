@@ -21,6 +21,9 @@ func socketPath(command *cli.Command, store session.Store) string {
 	return filepath.Join(filepath.Dir(string(store)), "daemon.sock")
 }
 
+// serveDaemon 启动常驻服务。
+// 这里把命令行参数翻译成 daemon 层的配置：socket 路径、审批解析、历史模式
+// 和 Session Options，然后交给 daemon.ServeBackends。
 func serveDaemon(ctx context.Context, command *cli.Command) error {
 	if err := checkArguments(command); err != nil {
 		return err
@@ -33,12 +36,11 @@ func serveDaemon(ctx context.Context, command *cli.Command) error {
 	}
 	defer closeLog()
 
-	root := command.Root()
-	store, err := openStore(root.String("state-dir"))
+	store, err := openStore(command.Root().String("state-dir"))
 	if err != nil {
 		return err
 	}
-	approval, err := providers.ApprovalSpec(root.String("approval"), root.IsSet("approval"))
+	approval, err := providers.ApprovalSpec(command.String("approval"), command.IsSet("approval"))
 	if err != nil {
 		return err
 	}
@@ -46,14 +48,12 @@ func serveDaemon(ctx context.Context, command *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	hidden, err := session.ParseToolKinds(root.String("hide-tools"))
-	if err != nil {
-		return err
-	}
-	return daemon.ServeBackends(ctx, socketPath(command, store), store, root.String("backend"), command.String("prewarm"), approval, session.Options{Review: command.Bool("review"), Archive: archive, HideTools: hidden})
+	return daemon.ServeBackends(ctx, socketPath(command, store), store, defaultBackend, command.String("prewarm"), approval, session.Options{Review: command.Bool("review"), Archive: archive})
 }
 
-func connectDaemon(ctx context.Context, command *cli.Command) error {
+// connectClient 作为客户端桥接进程，建立 stdio 到 daemon 的连接。
+// 只有显式设置过的选项才写进 ClientOptions，未设置的字段留给 daemon 默认值。
+func connectClient(ctx context.Context, command *cli.Command) error {
 	if err := checkArguments(command); err != nil {
 		return err
 	}
@@ -61,14 +61,13 @@ func connectDaemon(ctx context.Context, command *cli.Command) error {
 	if err != nil {
 		return err
 	}
-	root := command.Root()
 	var options daemon.ClientOptions
-	if root.IsSet("backend") {
-		value := root.String("backend")
+	if command.IsSet("backend") {
+		value := command.String("backend")
 		options.Backend = &value
 	}
-	if root.IsSet("hide-tools") {
-		value := root.String("hide-tools")
+	if command.IsSet("hide-tools") {
+		value := command.String("hide-tools")
 		options.HideTools = &value
 	}
 	if command.IsSet("review") {

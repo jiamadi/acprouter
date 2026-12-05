@@ -110,15 +110,11 @@ stop_existing
 
 if command -v setsid >/dev/null 2>&1; then
     nohup setsid ./bin/acp-router \
-        --approval "$approval" \
-        --history "$history" \
-        daemon --prewarm "$prewarm" "$@" \
+        daemon --approval "$approval" --history "$history" --prewarm "$prewarm" "$@" \
         </dev/null >>"$log_file" 2>&1 &
 else
     nohup ./bin/acp-router \
-        --approval "$approval" \
-        --history "$history" \
-        daemon --prewarm "$prewarm" "$@" \
+        daemon --approval "$approval" --history "$history" --prewarm "$prewarm" "$@" \
         </dev/null >>"$log_file" 2>&1 &
 fi
 daemon_pid=$!

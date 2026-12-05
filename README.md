@@ -19,14 +19,14 @@ ACP Router 是一个用 Go 编写的 Agent Client Protocol（ACP）代理，命�
 | Zed `args` 或 `env` | `--socket` 或 `ACPCLI_SOCKET` | 指定连接地址，须与 daemon 的 socket 一致 |
 | Zed `args` 或 `env` | `--state-dir` 或 `ACPCLI_STATE_DIR` | 未设置 socket 时，用于推导连接地址。daemon 的会话保存位置由它自己的配置决定 |
 | Zed Agent Panel | 模型、推理强度、模式 | 当前会话，由所选后端提供可用选项 |
-| Zed `args` | `--backend`、`--hide-tools` | 当前连接的新会话默认后端和工具卡过滤 |
+| Zed `args` | `connect --backend`、`connect --hide-tools` | 当前连接的新会话默认后端和工具卡过滤 |
 | Zed `args` | `connect --review` 或 `connect --review=false` | 为当前连接启用或关闭 FUSE Review |
-| daemon 启动参数 | `--approval`、`--state-dir`、`--history`、`daemon --prewarm` | 共享后端进程的审批策略、会话注册表、历史保存方式和启动时的预热 |
+| daemon 启动参数 | `--state-dir`、`daemon --approval`、`daemon --history`、`daemon --prewarm` | 共享后端进程的审批策略、会话注册表、历史保存方式和启动时的预热 |
 | daemon 运行环境 | `ACPCLI_*_COMMAND`、`CODEX_PATH` | 后端启动命令和 Codex 可执行文件路径 |
 
 只需要修改连接地址时，可以直接在 Zed 写 `"args": ["--socket", "/absolute/path/daemon.sock", "connect"]`，也可以保留 `"args": ["connect"]`，在同一个 Agent 配置中写 `"env": {"ACPCLI_SOCKET": "/absolute/path/daemon.sock"}`。daemon 一侧使用相同的 socket 路径。已经运行的 daemon 独立读取自己的参数和环境，改完后台配置后需要重启 daemon。
 
-例如，`"args": ["--backend", "codex", "--hide-tools", "read,search", "connect"]`。这些选项在 Zed 建立连接时生效。省略时沿用 daemon 的默认值，已有 daemon 启动命令也可以继续用。首次升级需要同时更新 `connect` 和 daemon 的二进制。
+例如，`"args": ["connect", "--backend", "codex", "--hide-tools", "read,search"]`。这些选项在 Zed 建立连接时生效。省略时沿用 daemon 的默认值，已有 daemon 启动命令也可以继续用。首次升级需要同时更新 `connect` 和 daemon 的二进制。
 
 ## 快速开始
 
@@ -51,7 +51,7 @@ ACP Router 是一个用 Go 编写的 Agent Client Protocol（ACP）代理，命�
 3. 启动 daemon。首次试用可关闭预热，只启动实际选择的后端。
 
    ```sh
-   ./bin/acp-router --approval ask daemon --prewarm ""
+   ./bin/acp-router daemon --approval ask --prewarm ""
    ```
 
    保持这个终端运行，在另一个终端执行 `tail -f logs/acpcli.log`。看到 `daemon listening` 后再连接。试用结束时，在 daemon 的终端按 Ctrl+C 即可停止服务。
@@ -64,7 +64,7 @@ ACP Router 是一个用 Go 编写的 Agent Client Protocol（ACP）代理，命�
        "acp-router": {
          "type": "custom",
          "command": "/absolute/path/to/acp-router/bin/acp-router",
-         "args": ["--backend", "cursor", "connect"]
+         "args": ["connect", "--backend", "cursor"]
        }
      }
    }
@@ -98,10 +98,10 @@ Zed 配置一个 Agent，`connect` 转发 ACP。daemon 为每个客户端连接�
 FUSE（Filesystem in Userspace，用户空间文件系统）用于让 Agent 在 overlay 中工作。Linux 上安装 `fuse-overlayfs` 和 `fusermount3`，确保 daemon 启动用户可以访问 `/dev/fuse`，然后启动：
 
 ```sh
-./bin/acp-router --approval ask daemon --prewarm cursor,codex
+./bin/acp-router daemon --approval ask --prewarm cursor,codex
 ```
 
-在 Zed 中把 `args` 改为 `["--backend", "cursor", "connect", "--review"]`。Zed 通过 ACP 声明 `fs.writeTextFile`。后端成功完成一轮后，路由器提取本轮的普通 UTF-8 文本修改，通过当前连接向 Zed 发出 `fs/write_text_file`。Zed 在 **Review Changes** 中展示修改。切换后端时，每条后端会话使用自己的挂载，回写只读取执行本轮的挂载。关闭会话会清理挂载，重开历史会话会创建新挂载。
+在 Zed 中把 `args` 改为 `["connect", "--backend", "cursor", "--review"]`。Zed 通过 ACP 声明 `fs.writeTextFile`。后端成功完成一轮后，路由器提取本轮的普通 UTF-8 文本修改，通过当前连接向 Zed 发出 `fs/write_text_file`。Zed 在 **Review Changes** 中展示修改。切换后端时，每条后端会话使用自己的挂载，回写只读取执行本轮的挂载。关闭会话会清理挂载，重开历史会话会创建新挂载。
 
 回写支持单个不超过 8 MiB 的普通 UTF-8 文本文件。涉及普通文本文件删除或重命名时，路由器将本轮文本改动一起导出为补丁，回合结果会给出补丁路径。可在真实工作区用 `git apply --stat <补丁路径>` 查看范围，用 `git apply --check <补丁路径>` 检查冲突，审核后用 `git apply <补丁路径>` 应用。补丁保存在 daemon 所在机器的临时目录，关闭会话后仍可使用。权限位、二进制和符号链接的改动不回写。FUSE overlay 隔离工作区内经挂载目录进行的写入，Agent 访问绝对路径、工作区外路径或运行命令仍受后端权限策略控制。
 
@@ -109,7 +109,7 @@ FUSE（Filesystem in Userspace，用户空间文件系统）用于让 Agent 在 
 
 ## 隐藏工具卡
 
-在 Zed 的 `args` 中设置 `["--hide-tools", "read,search,think", "connect"]`，也可以在该 Agent 的 `env` 中设置 `ACPCLI_HIDE_TOOLS`。命令行优先，默认显示全部。类别包括 `read`、`edit`、`delete`、`move`、`search`、`execute`、`think`、`fetch`、`switch_mode`、`other`。需要审批的隐藏工具会在弹出审批前显示。
+在 Zed 的 `args` 中设置 `["connect", "--hide-tools", "read,search,think"]`，也可以在该 Agent 的 `env` 中设置 `ACPCLI_HIDE_TOOLS`。命令行优先，默认显示全部。类别包括 `read`、`edit`、`delete`、`move`、`search`、`execute`、`think`、`fetch`、`switch_mode`、`other`。需要审批的隐藏工具会在弹出审批前显示。
 
 ## 后端配置
 
@@ -148,7 +148,7 @@ Codex 默认使用内嵌的 Go ACP 适配器。运行机器需要已安装并登
 
 ```sh
 ACPCLI_CLAUDE_COMMAND='["npx","-y","@agentclientprotocol/claude-agent-acp"]' \
-  ./bin/acp-router --backend claude --approval ask daemon --prewarm ""
+  ./bin/acp-router daemon --approval ask --prewarm ""
 ```
 
 ACP 模型 ID 使用 `<后端>/<原生模型 ID>`，例如 `codex/gpt-6.2-sol`。面板使用后端提供的显示名称，模型和推理档位依实际安装版本和账户而定。 [ACP 会话配置协议](https://agentclientprotocol.com/protocol/v1/session-config-options)
@@ -162,21 +162,21 @@ daemon 在客户端连接存续期间保留已用的后端会话，切回时复�
 在运行后端的机器上启动一个服务。例如，在 Zed SSH 工作区中，在远端主机执行：
 
 ```sh
-./bin/acp-router --backend codex --approval full daemon --prewarm codex,cursor,antigravity
+./bin/acp-router daemon --approval full --prewarm codex,cursor,antigravity
 ```
 
 ### 参数速查
 
-全局参数写在 `daemon`、`connect` 或 `session` 前。`--prewarm` 写在 `daemon` 后，`--review` 写在要配置的 `connect` 或 `daemon` 后。可运行 `./bin/acp-router --help`、`./bin/acp-router connect --help` 和 `./bin/acp-router daemon --help` 查看完整列表。
+全局参数写在 `daemon`、`connect` 或 `session` 前。`--approval`、`--history` 和 `--prewarm` 写在 `daemon` 后，`--backend` 和 `--hide-tools` 写在 `connect` 后，`--review` 写在要配置的 `connect` 或 `daemon` 后。可运行 `./bin/acp-router --help`、`./bin/acp-router connect --help` 和 `./bin/acp-router daemon --help` 查看完整列表。
 
 | 参数 | 默认值 | 用途 |
 | --- | --- | --- |
-| `--backend` | `claude` | 新线程默认后端 |
-| `--approval` | `full` | 后端工具审批策略，也可用 `ACPCLI_APPROVAL` |
-| `--history` | `reference` | 历史保存方式，也可用 `ACPCLI_HISTORY` |
-| `--hide-tools` | 空 | 按类别隐藏工具卡，也可用 `ACPCLI_HIDE_TOOLS` |
 | `--state-dir` | 系统用户配置目录下的 `acpcli/sessions` | 会话注册表目录，也可用 `ACPCLI_STATE_DIR` |
 | `--socket` | 注册表目录同级的 `daemon.sock` | daemon 和 `connect` 要使用同一路径，也可用 `ACPCLI_SOCKET` |
+| `connect --backend` | `claude` | 新线程默认后端 |
+| `connect --hide-tools` | 空 | 按类别隐藏工具卡，也可用 `ACPCLI_HIDE_TOOLS` |
+| `daemon --approval` | `full` | 后端工具审批策略，也可用 `ACPCLI_APPROVAL` |
+| `daemon --history` | `reference` | 历史保存方式，也可用 `ACPCLI_HISTORY` |
 | `daemon --prewarm` | `codex,cursor,antigravity,workbuddy` | 启动时探测的后端列表，传 `""` 跳过 |
 | `daemon --review` | 关闭 | 启用 Linux FUSE Review |
 
@@ -184,7 +184,7 @@ daemon 在客户端连接存续期间保留已用的后端会话，切回时复�
 
 让服务在你使用 Zed 期间持续运行。将 Zed 自定义 Agent 的 `command` 指向同一个绝对路径，`args` 设为 `["connect"]`。Zed 仍通过 stdio 使用 ACP，桥接进程将消息转发到 Unix socket。默认 socket 位于状态目录的上一级，文件名为 `daemon.sock`。如需指定其他路径，可在服务和桥接进程两端使用同一个 `--socket` 或 `ACPCLI_SOCKET`。
 
-在 Zed SSH 工作区里，把二进制放到远端，并以远端工作区用户启动 daemon 和安装、登录后端。Zed 在远端运行 `connect`，所以 `command` 填远端的绝对路径。自定义 socket 时，例如用 `./bin/acp-router --socket /absolute/path/daemon.sock --backend codex --approval ask daemon --prewarm ""` 启动，并把 Zed 的 `args` 设为 `["--socket", "/absolute/path/daemon.sock", "connect"]`。
+在 Zed SSH 工作区里，把二进制放到远端，并以远端工作区用户启动 daemon 和安装、登录后端。Zed 在远端运行 `connect`，所以 `command` 填远端的绝对路径。自定义 socket 时，例如用 `./bin/acp-router --socket /absolute/path/daemon.sock daemon --approval ask --prewarm ""` 启动，并把 Zed 的 `args` 设为 `["--socket", "/absolute/path/daemon.sock", "connect", "--backend", "codex"]`。
 
 ### 切换模型与后端
 
@@ -192,7 +192,7 @@ daemon 在客户端连接存续期间保留已用的后端会话，切回时复�
 
 在 Zed 的 **Model** 菜单选择带后端标识的模型。推理强度和模式取决于目标后端提供的配置。同后端换模型会继续使用原生会话。跨后端切换会打开或恢复目标原生会话，在下一条提示附上近期尚未交接的对话文本。统一会话 ID 保持稳定，执行中或等待审批时需先结束或取消当前回合。
 
-daemon 默认预热 Codex、Cursor 和 Antigravity。可用 `--prewarm` 指定名单或传入空值关闭预热。预热会启动短生命周期的后端进程，完成握手并创建一条临时空会话，随后退出。当前预热结果还未写入共享模型目录，所以日志里的 `backend prewarm ready` 只表示探测成功。如果首次使用时菜单里缺少目标后端的模型，可用 `--backend <后端>` 启动 daemon，再开新线程直接使用该后端。日志出现 `daemon listening` 后即可连接。预热失败会写入日志，其他后端仍可用。
+daemon 默认预热 Codex、Cursor 和 Antigravity。可用 `--prewarm` 指定名单或传入空值关闭预热。预热会启动短生命周期的后端进程，完成握手并创建一条临时空会话，随后退出。当前预热结果还未写入共享模型目录，所以日志里的 `backend prewarm ready` 只表示探测成功。如果首次使用时菜单里缺少目标后端的模型，可在 Zed 中配置 `connect --backend <后端>`，再开新线程直接使用该后端。日志出现 `daemon listening` 后即可连接。预热失败会写入日志，其他后端仍可用。
 
 客户端断开会关闭其活动会话，daemon 和共享后端继续运行，已保存的聊天可重新加载。活动回合与待审批请求的断线重接属于后续工作。
 
@@ -207,7 +207,7 @@ ACP Router 提供 `session/new`、`session/list`、`session/load` 和 `session/c
 
 注册表默认位于系统用户配置目录下的 `acpcli/sessions`，可通过 `--state-dir` 或 `ACPCLI_STATE_DIR` 指定。恢复时，客户端提供原始工作区和本次连接需要的 MCP 配置。
 
-启动 daemon 时用 `--history reference|archive` 或环境变量 `ACPCLI_HISTORY` 选择保存方式，例如 `./bin/acp-router --history archive daemon`。
+启动 daemon 时用 `daemon --history reference|archive` 或环境变量 `ACPCLI_HISTORY` 选择保存方式，例如 `./bin/acp-router daemon --history archive`。
 
 - `reference`（默认）保存统一会话 ID、工作区和原生会话绑定。daemon 额外保存每轮归属和各后端的同步进度，恢复时按全局轮次拼接各后端的原生回放。后端需要保留原生会话并能完整回放用户提示。
 - `archive` 在索引之外，还保存通过 ACP Router 发送的用户输入和收到的可回放事件，包括回复、工具调用和计划。已有完整归档时，原生会话暂时不可用也能回放。活动工具和审批请求仍由原后端持有。

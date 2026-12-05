@@ -15,13 +15,15 @@ import (
 )
 
 func main() {
-	// Entry for the CLI; flags and subcommands are wired in newCommand.
-	// Fatal exits are intentional for top-level startup failures.
+	// 命令行入口：全局 flag 与子命令统一在 newCommand 里装配。
+	// 顶层启动失败直接用 Fatal 退出，便于 Zed 等调用方通过退出码发现配置错误。
 	log.SetFlags(0)
 	if err := newCommand().Run(context.Background(), compatibleArgs(os.Args)); err != nil {
 		log.Fatal(err)
 	}
 }
+
+const defaultBackend = "claude"
 
 func newCommand() *cli.Command {
 	return &cli.Command{
@@ -29,34 +31,47 @@ func newCommand() *cli.Command {
 		Usage: "ACP Router for agent backends and local sessions",
 		Flags: []cli.Flag{
 			&cli.StringFlag{Name: "socket", Sources: cli.EnvVars("ACPCLI_SOCKET"), Usage: "Local daemon socket path"},
-			&cli.StringFlag{Name: "backend", Value: "claude", Usage: "Default backend for new sessions"},
-			&cli.StringFlag{Name: "approval", Value: "full", Sources: cli.EnvVars("ACPCLI_APPROVAL"), Usage: "Approval level: ask, edit, or full (全部授权). One level for every backend, or per backend as antigravity=full,cursor=ask"},
-			&cli.StringFlag{Name: "hide-tools", Sources: cli.EnvVars("ACPCLI_HIDE_TOOLS"), Usage: "Comma-separated ACP tool kinds to hide from the client (empty shows all): " + strings.Join(session.ToolKinds, ", ")},
-			&cli.StringFlag{Name: "history", Value: "reference", Sources: cli.EnvVars("ACPCLI_HISTORY"), Usage: "Session history storage: reference or archive"},
 			&cli.StringFlag{Name: "state-dir", Sources: cli.EnvVars("ACPCLI_STATE_DIR"), Usage: "Session registry directory"},
 		},
 		Commands: []*cli.Command{
-			{Name: "daemon", Usage: "Run a shared ACP service on a local Unix socket", Action: serveDaemon,
+			{
+				Name:   "daemon",
+				Usage:  "Run a shared ACP service on a local Unix socket",
+				Action: serveDaemon,
 				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "approval", Value: "full", Sources: cli.EnvVars("ACPCLI_APPROVAL"), Usage: "Approval level: ask, edit, or full (全部授权). One level for every backend, or per backend as antigravity=full,cursor=ask"},
+					&cli.StringFlag{Name: "history", Value: "reference", Sources: cli.EnvVars("ACPCLI_HISTORY"), Usage: "Session history storage: reference or archive"},
 					&cli.StringFlag{Name: "prewarm", Value: "codex,cursor,antigravity,workbuddy", Usage: "Comma-separated backends to initialize and open an empty session on"},
 					&cli.BoolFlag{Name: "review", Usage: "Use Linux FUSE workspaces and send text changes back to the ACP client"},
-				}},
-			{Name: "connect", Usage: "Bridge stdin/stdout to the shared ACP service", Action: connectDaemon,
-				Flags: []cli.Flag{&cli.BoolFlag{Name: "review", Usage: "Override FUSE Review for this connection"}}},
+				},
+			},
+			{
+				Name:   "connect",
+				Usage:  "Bridge stdin/stdout to the shared ACP service",
+				Action: connectClient,
+				Flags: []cli.Flag{
+					&cli.StringFlag{Name: "backend", Value: defaultBackend, Usage: "Default backend for new sessions"},
+					&cli.StringFlag{Name: "hide-tools", Sources: cli.EnvVars("ACPCLI_HIDE_TOOLS"), Usage: "Comma-separated ACP tool kinds to hide from the client (empty shows all): " + strings.Join(session.ToolKinds, ", ")},
+					&cli.BoolFlag{Name: "review", Usage: "Override FUSE Review for this connection"},
+				},
+			},
 			{
 				Name:  "session",
 				Usage: "Inspect the local session registry",
-				Commands: []*cli.Command{{
-					Name:   "list",
-					Usage:  "List saved sessions as JSON",
-					Action: listSessions,
-				}},
-			}},
+				Commands: []*cli.Command{
+					{
+						Name:   "list",
+						Usage:  "List saved sessions as JSON",
+						Action: listSessions,
+					},
+				},
+			},
+		},
 	}
 }
 
 func archiveHistory(command *cli.Command) (bool, error) {
-	switch mode := command.Root().String("history"); mode {
+	switch mode := command.String("history"); mode {
 	case "reference":
 		return false, nil
 	case "archive":
@@ -99,7 +114,8 @@ func openStore(dir string) (session.Store, error) {
 	return session.Store(dir), nil
 }
 
-// compatibleArgs accepts the single-dash flags used in existing Zed settings.
+// compatibleArgs 兼容旧版 Zed 设置里使用的单横线 flag（例如 -backend）。
+// 这里只做等价改写，不改变参数含义；遇到 -- 之后停止处理。
 func compatibleArgs(args []string) []string {
 	result := append([]string(nil), args...)
 	for i := 1; i < len(result); i++ {
