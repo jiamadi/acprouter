@@ -3,6 +3,7 @@ package session_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -1462,6 +1463,164 @@ func TestSessionLoadReclaimsActiveSession(t *testing.T) {
 				"sessionId": sid, "cwd": cwd, "mcpServers": []any{},
 			}); loadErr != nil {
 				t.Fatalf("reclaim back to client1 failed: %+v", loadErr)
+			}
+		})
+	}
+}
+
+func TestModelSwitchRecoversFromMissingNativeRollout(t *testing.T) {
+	for _, seenBeforeSwitch := range []bool{false, true} {
+		name := "unseen_binding"
+		if seenBeforeSwitch {
+			name = "deleted_rollout"
+		}
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			cwd, store := t.TempDir(), session.Store(t.TempDir())
+
+			var mu sync.Mutex
+			codexSeq := 0
+			rollouts := make(map[string]bool)
+			var codexLoadCalls int
+			var promptsOnCodex []string
+
+			codexModel := acp.Raw([]acp.Object{{
+				"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"),
+				"currentValue": acp.Raw("gpt-5"),
+				"options":      acp.Raw([]map[string]string{{"value": "gpt-5", "name": "GPT-5"}}),
+			}})
+			agyModel := acp.Raw([]acp.Object{{
+				"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"),
+				"currentValue": acp.Raw("gemini"),
+				"options":      acp.Raw([]map[string]string{{"value": "gemini", "name": "Gemini"}}),
+			}})
+
+			codexDef := backend.Definition{ID: "codex", Name: "Codex", Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+				peer := acp.NewPeer(in, out)
+				return peer.Read(func(msg acp.Message) {
+					params := acp.Decode[acp.Object](msg.Params)
+					mu.Lock()
+					defer mu.Unlock()
+					switch msg.Method {
+					case "initialize":
+						peer.Reply(msg.ID, acp.Raw(acp.Object{
+							"protocolVersion":   acp.Raw(1),
+							"agentCapabilities": acp.Raw(map[string]bool{"loadSession": true}),
+						}), nil)
+					case "session/new":
+						codexSeq++
+						id := fmt.Sprintf("codex-thread-%d", codexSeq)
+						peer.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw(id), "configOptions": codexModel}), nil)
+					case "session/load":
+						codexLoadCalls++
+						id := acp.Decode[string](params["sessionId"])
+						if !rollouts[id] {
+							peer.Reply(msg.ID, nil, acp.Failure(-32603, fmt.Sprintf(`{"details": "no rollout found for thread id %s"}`, id)))
+							return
+						}
+						peer.Reply(msg.ID, acp.Raw(acp.Object{"configOptions": codexModel}), nil)
+					case "session/prompt":
+						id := acp.Decode[string](params["sessionId"])
+						rollouts[id] = true
+						var sb strings.Builder
+						for _, b := range acp.Decode[[]acp.Object](params["prompt"]) {
+							sb.WriteString(acp.Decode[string](b["text"]))
+							sb.WriteByte('\n')
+						}
+						promptsOnCodex = append(promptsOnCodex, sb.String())
+						peer.Reply(msg.ID, acp.Raw(acp.Object{"stopReason": acp.Raw("end_turn")}), nil)
+					}
+				})
+			}}
+
+			agyDef := backend.Definition{ID: "antigravity", Name: "Antigravity", Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+				peer := acp.NewPeer(in, out)
+				return peer.Read(func(msg acp.Message) {
+					switch msg.Method {
+					case "initialize":
+						peer.Reply(msg.ID, acp.Raw(acp.Object{"protocolVersion": acp.Raw(1)}), nil)
+					case "session/new":
+						peer.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw("agy-thread"), "configOptions": agyModel}), nil)
+					case "session/prompt":
+						peer.Reply(msg.ID, acp.Raw(acp.Object{"stopReason": acp.Raw("end_turn")}), nil)
+					}
+				})
+			}}
+
+			in, out := net.Pipe()
+			deadline, _ := ctx.Deadline()
+			_ = in.SetDeadline(deadline)
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				defer out.Close()
+				_ = session.Serve(ctx, out, out, []backend.Definition{codexDef, agyDef}, "codex", store, session.Options{
+					ModelCatalog: func(id string) json.RawMessage {
+						if id == "codex" {
+							return codexModel
+						}
+						return agyModel
+					},
+				})
+			}()
+			client := acp.NewPeer(in, in)
+			go func() { _ = client.Read(func(acp.Message) {}) }()
+			defer func() {
+				_ = in.Close()
+				<-done
+			}()
+
+			call := func(method string, params any) acp.Object {
+				t.Helper()
+				res, err := client.Call(ctx, method, acp.Raw(params))
+				if err != nil {
+					t.Fatalf("%s: %+v", method, err)
+				}
+				return acp.Decode[acp.Object](res)
+			}
+			call("initialize", map[string]int{"protocolVersion": 1})
+			sid := acp.Decode[string](call("session/new", map[string]string{"cwd": cwd})["sessionId"])
+
+			if seenBeforeSwitch {
+				call("session/prompt", map[string]any{
+					"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "first-on-codex"}},
+				})
+			}
+
+			// Switch to antigravity, run a prompt there, then expire any codex rollout on disk.
+			call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "acpcli/model", "value": "antigravity/gemini"})
+			call("session/prompt", map[string]any{
+				"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "middle-on-agy"}},
+			})
+			mu.Lock()
+			clear(rollouts)
+			mu.Unlock()
+
+			// Switching back to codex must succeed even when codex has no rollout on disk.
+			res := call("session/set_config_option", map[string]string{"sessionId": sid, "configId": "acpcli/model", "value": "codex/gpt-5"})
+			opts := acp.Decode[[]acp.Object](res["configOptions"])
+			if got := acp.Decode[string](opts[0]["currentValue"]); got != "codex/gpt-5" {
+				t.Fatalf("model after switch = %q, want codex/gpt-5", got)
+			}
+			call("session/prompt", map[string]any{
+				"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "after-fallback"}},
+			})
+
+			mu.Lock()
+			defer mu.Unlock()
+			if !seenBeforeSwitch && codexLoadCalls != 0 {
+				t.Fatalf("expected Seen==0 to skip session/load, got %d load calls", codexLoadCalls)
+			}
+			if seenBeforeSwitch && codexLoadCalls != 1 {
+				t.Fatalf("expected Seen>0 to attempt session/load once before fallback, got %d", codexLoadCalls)
+			}
+			lastPrompt := promptsOnCodex[len(promptsOnCodex)-1]
+			if !strings.Contains(lastPrompt, "middle-on-agy") {
+				t.Fatalf("expected handoff context in resumed prompt, got %q", lastPrompt)
+			}
+			if seenBeforeSwitch && !strings.Contains(lastPrompt, "first-on-codex") {
+				t.Fatalf("expected earlier codex turn re-included after rollout loss, got %q", lastPrompt)
 			}
 		})
 	}

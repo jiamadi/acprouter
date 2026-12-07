@@ -222,7 +222,7 @@ func (s *session) readHistory(key historyBinding, init acp.Object) ([]acp.Object
 	if spec == nil {
 		return nil, nil, acp.Failure(-32602, "history backend is unavailable: "+key.Backend)
 	}
-	b, _, err := s.openBackend(spec, init, key.ID, true)
+	b, _, _, err := s.openBackend(spec, init, key.ID, true)
 	if err != nil {
 		return nil, nil, err
 	}

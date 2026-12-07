@@ -202,6 +202,9 @@ func (r *router) loadSession(msg acp.Message, params acp.Object) {
 		}
 		s.skills = skill.Load(record.CWD)
 		result, rpcErr := s.connect(spec, init, record.NativeID)
+		if rpcErr != nil && record.NativeID != "" && record.Handoff != nil && record.Handoff.Native[record.Backend].Seen == 0 && s.ctx.Err() == nil {
+			result, rpcErr = s.connect(spec, init, "")
+		}
 		if rpcErr != nil && s.canReplayArchive() {
 			s.historyReplay = nil
 			rpcErr = s.restoreHistory(nil, init, record.Backend, record.NativeID)

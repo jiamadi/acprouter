@@ -42,7 +42,7 @@ type connection struct {
 }
 
 func (s *session) connect(spec *backend.Definition, init acp.Object, resumeID string) (acp.Object, *acp.Error) {
-	b, result, err := s.openBackend(spec, init, resumeID, false)
+	b, result, _, err := s.openBackend(spec, init, resumeID, false)
 	if err != nil {
 		return nil, err
 	}
@@ -62,7 +62,7 @@ func (s *session) connect(spec *backend.Definition, init acp.Object, resumeID st
 	return result, nil
 }
 
-func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeID string, suppressReplay bool) (*connection, acp.Object, *acp.Error) {
+func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeID string, suppressReplay bool) (*connection, acp.Object, bool, *acp.Error) {
 	cwd := acp.Decode[string](s.params["cwd"])
 	params := s.params
 	var workspace *review.Workspace
@@ -70,7 +70,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 		capabilities := acp.Decode[acp.Object](init["clientCapabilities"])
 		fs := acp.Decode[acp.Object](capabilities["fs"])
 		if !acp.Decode[bool](fs["writeTextFile"]) {
-			return nil, nil, acp.Failure(-32603, "review mode requires the client fs.writeTextFile capability")
+			return nil, nil, false, acp.Failure(-32603, "review mode requires the client fs.writeTextFile capability")
 		}
 		var key string
 		if s.id != "" {
@@ -79,7 +79,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 		var err error
 		workspace, err = review.OpenKeyed(s.ctx, cwd, key)
 		if err != nil {
-			return nil, nil, acp.Failure(-32603, err.Error())
+			return nil, nil, false, acp.Failure(-32603, err.Error())
 		}
 		cwd, params = workspace.Mount, workspace.ToBackend(params)
 		init = maps.Clone(init)
@@ -91,7 +91,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 	if err != nil {
 		closeReview(workspace)
 		log.Printf("backend launch failed session=%s target=%s error=%q", s.id, spec.ID, err.Error())
-		return nil, nil, acp.Failure(-32603, spec.Name+": "+err.Error())
+		return nil, nil, false, acp.Failure(-32603, spec.Name+": "+err.Error())
 	}
 	b := &connection{tools: newToolFilter(s.router.options.HideTools), review: workspace, spec: spec, peer: process.Peer, ctx: process.Context, done: make(chan struct{}), suppressReplay: suppressReplay}
 	if workspace != nil {
@@ -117,7 +117,9 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 			}
 		}
 	}()
+	loadCalled := false
 	result, nativeID, rpcErr := process.OpenSession(init, params, resumeID, func() {
+		loadCalled = true
 		b.mu.Lock()
 		defer b.mu.Unlock()
 		b.nativeID = resumeID
@@ -126,10 +128,10 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 	})
 	if rpcErr != nil {
 		log.Printf("backend setup failed session=%s target=%s code=%d", s.id, spec.ID, rpcErr.Code)
-	}
-	if rpcErr != nil {
 		b.close()
-		return nil, nil, rpcErr
+		<-b.done
+		loadFailed := resumeID != "" && (loadCalled || rpcErr.Message == "backend does not support session/load")
+		return nil, nil, loadFailed, rpcErr
 	}
 
 	b.mu.Lock()
@@ -144,7 +146,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 	b.mu.Lock()
 	result["configOptions"] = s.snapshotConfig(b, result["configOptions"])
 	b.mu.Unlock()
-	return b, result, nil
+	return b, result, false, nil
 }
 
 // applyApprovalMode sends the configured approval mode to the backend before the client sees the session.

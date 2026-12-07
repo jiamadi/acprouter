@@ -94,11 +94,16 @@ func (s *session) setUnifiedModel(id string, init acp.Object, replace bool) (jso
 				<-b.done
 			}
 			binding := s.Native[target]
-			if replace {
+			if replace || binding.Seen == 0 {
 				binding.ID = ""
 			}
+			var loadFailed bool
 			var err *acp.Error
-			b, _, err = s.openBackend(spec, init, binding.ID, true)
+			b, _, loadFailed, err = s.openBackend(spec, init, binding.ID, true)
+			if err != nil && binding.ID != "" && loadFailed && s.ctx.Err() == nil {
+				log.Printf("model switch resume failed session=%s target=%s native=%s; starting fresh native session", s.id, target, binding.ID)
+				b, _, _, err = s.openBackend(spec, init, "", true)
+			}
 			if err != nil {
 				return nil, err, false
 			}
