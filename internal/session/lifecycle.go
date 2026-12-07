@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/jiamadi/acpcli/internal/acp"
+	"github.com/jiamadi/acpcli/internal/backend"
 	"github.com/jiamadi/acpcli/internal/skill"
 )
 
@@ -38,6 +40,9 @@ type session struct {
 	skills        skill.Catalog
 	historyReplay []acp.Message
 	promptTitle   atomic.Pointer[string]
+	ctx           context.Context
+	cancel        context.CancelFunc
+	attached      bool
 	releaseRecord func()
 }
 
@@ -52,13 +57,25 @@ func (r *router) newSession(msg acp.Message, params acp.Object) {
 		r.front.Reply(msg.ID, nil, acp.Failure(-32603, err.Error()))
 		return
 	}
-	s := &session{router: r, id: hex.EncodeToString(id), params: params}
-	release, err := r.store.lock(s.id)
+	ctx, cancel := context.WithCancel(r.ctx)
+	s := &session{router: r, id: hex.EncodeToString(id), params: params, ctx: ctx, cancel: cancel, attached: true}
+	releaseClaim, err := r.options.Sessions.acquire(ctx, s.id, s)
 	if err != nil {
+		cancel()
 		r.front.Reply(msg.ID, nil, acp.Failure(-32603, err.Error()))
 		return
 	}
-	s.releaseRecord = release
+	releaseLock, err := r.store.lock(s.id)
+	if err != nil {
+		releaseClaim()
+		cancel()
+		r.front.Reply(msg.ID, nil, acp.Failure(-32603, err.Error()))
+		return
+	}
+	s.releaseRecord = func() {
+		releaseLock()
+		releaseClaim()
+	}
 	r.sessions[s.id] = s
 	s.op.Lock()
 	s.beginOp()
@@ -158,38 +175,31 @@ func (r *router) loadSession(msg acp.Message, params acp.Object) {
 			return
 		}
 	}
-	release, err := r.store.lock(id)
-	if err != nil {
-		r.front.Reply(msg.ID, nil, acp.Failure(-32603, err.Error()))
-		return
-	}
-	record, err := r.store.load(id)
-	if err != nil {
-		release()
-		r.front.Reply(msg.ID, nil, acp.Failure(-32603, err.Error()))
-		return
-	}
-	spec := r.find(record.Backend)
-	if spec == nil {
-		release()
-		r.front.Reply(msg.ID, nil, acp.Failure(-32602, "session backend is not configured: "+record.Backend))
-		return
-	}
-	if !sameWorkspace(acp.Decode[string](params["cwd"]), record.CWD) {
-		release()
-		r.front.Reply(msg.ID, nil, acp.Failure(-32602, "session/load requires the original workspace: "+record.CWD))
+	if _, _, rpcErr := r.validateLoad(id, acp.Decode[string](params["cwd"])); rpcErr != nil {
+		r.front.Reply(msg.ID, nil, rpcErr)
 		return
 	}
 	delete(params, "sessionId")
-	s := &session{router: r, id: id, params: params, started: true, releaseRecord: release}
-	if record.Handoff != nil {
-		s.handoffState = *record.Handoff
-	}
+	ctx, cancel := context.WithCancel(r.ctx)
+	s := &session{router: r, id: id, params: params, started: true, ctx: ctx, cancel: cancel, attached: true}
 	s.op.Lock()
 	s.beginOp()
 	r.sessions[id] = s
 	init := r.init
 	r.async(func() {
+		fail := func(rpcErr *acp.Error) {
+			s.releaseSessionRecord()
+			_, _ = s.finishPending(init, false)
+			s.reply(msg.ID, nil, rpcErr, false)
+		}
+		record, spec, rpcErr := s.claimLoad(id, acp.Decode[string](params["cwd"]))
+		if rpcErr != nil {
+			fail(rpcErr)
+			return
+		}
+		if record.Handoff != nil {
+			s.handoffState = *record.Handoff
+		}
 		s.skills = skill.Load(record.CWD)
 		result, rpcErr := s.connect(spec, init, record.NativeID)
 		if rpcErr != nil && s.canReplayArchive() {
@@ -220,12 +230,69 @@ func (r *router) loadSession(msg acp.Message, params acp.Object) {
 	})
 }
 
+func (r *router) validateLoad(id, cwd string) (sessionRecord, *backend.Definition, *acp.Error) {
+	record, err := r.store.load(id)
+	if err != nil {
+		return sessionRecord{}, nil, acp.Failure(-32603, err.Error())
+	}
+	spec := r.find(record.Backend)
+	if spec == nil {
+		return sessionRecord{}, nil, acp.Failure(-32602, "session backend is not configured: "+record.Backend)
+	}
+	if !sameWorkspace(cwd, record.CWD) {
+		return sessionRecord{}, nil, acp.Failure(-32602, "session/load requires the original workspace: "+record.CWD)
+	}
+	return record, spec, nil
+}
+
+func (s *session) claimLoad(id, cwd string) (sessionRecord, *backend.Definition, *acp.Error) {
+	releaseClaim, err := s.router.options.Sessions.acquire(s.ctx, id, s)
+	if err != nil {
+		return sessionRecord{}, nil, acp.Failure(-32603, err.Error())
+	}
+	releaseLock, err := s.router.store.lock(id)
+	if err != nil {
+		releaseClaim()
+		return sessionRecord{}, nil, acp.Failure(-32603, err.Error())
+	}
+	s.setReleaseRecord(func() {
+		releaseLock()
+		releaseClaim()
+	})
+	return s.router.validateLoad(id, cwd)
+}
+
+func (s *session) setReleaseRecord(release func()) {
+	s.stateMu.Lock()
+	s.releaseRecord = release
+	s.stateMu.Unlock()
+}
+
 func (s *session) releaseSessionRecord() {
 	s.stateMu.Lock()
 	release := s.releaseRecord
 	s.releaseRecord = nil
+	s.attached = false
+	cancel := s.cancel
 	s.stateMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 	if release != nil {
 		release()
 	}
+}
+
+// detach cancels any active work on the session, waits for backend processes and mounts to close,
+// and releases the session lock so a reconnecting client can take over cleanly.
+func (s *session) detach() {
+	s.turn.cancel()
+	if s.cancel != nil {
+		s.cancel()
+	}
+	s.op.Lock()
+	defer s.op.Unlock()
+	s.closeBackends()
+	s.waitBackends()
+	s.releaseSessionRecord()
 }

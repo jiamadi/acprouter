@@ -12,6 +12,7 @@
 //
 // Session lifecycle and persistence:
 //   - lifecycle.go: defines session state and implements session/new, session/list, session/load, and fallback handling.
+//   - registry.go: Registry coordinates cross-connection session ownership so reconnecting clients can detach and reclaim active sessions.
 //   - session_store.go: Store atomically reads/writes session metadata JSON and uses .locks file locks to prevent concurrent writes.
 //
 // Backend connections, models, and config mapping:

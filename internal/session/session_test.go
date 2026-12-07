@@ -1272,3 +1272,197 @@ func TestEmbeddedContextCapabilitiesAndFallback(t *testing.T) {
 		})
 	}
 }
+
+func TestSessionLoadReclaimsActiveSession(t *testing.T) {
+	cases := []struct {
+		name           string
+		blockOldPrompt bool
+	}{
+		{name: "idle owner"},
+		{name: "in-flight prompt owner", blockOldPrompt: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+
+			cwd := t.TempDir()
+			store := session.Store(t.TempDir())
+			registry := &session.Registry{}
+
+			var mu sync.Mutex
+			promptCount := 0
+			promptStarted := make(chan struct{}, 1)
+			var blockOnce sync.Once
+
+			list := []backend.Definition{{
+				ID: "codex", Name: "Codex",
+				Run: func(bctx context.Context, _ string, r io.Reader, w io.Writer) error {
+					p := acp.NewPeer(r, w)
+					return p.Read(func(msg acp.Message) {
+						switch msg.Method {
+						case "initialize":
+							p.Reply(msg.ID, acp.Raw(map[string]any{
+								"protocolVersion":   1,
+								"agentCapabilities": map[string]bool{"loadSession": true},
+							}), nil)
+						case "session/new":
+							p.Reply(msg.ID, acp.Raw(map[string]any{"sessionId": "codex-native"}), nil)
+						case "session/load":
+							p.Reply(msg.ID, acp.Raw(map[string]any{}), nil)
+						case "session/prompt":
+							mu.Lock()
+							promptCount++
+							count := promptCount
+							mu.Unlock()
+							if tc.blockOldPrompt && count == 1 {
+								select {
+								case promptStarted <- struct{}{}:
+								default:
+								}
+								go blockOnce.Do(func() {
+									<-bctx.Done()
+								})
+								return
+							}
+							p.Reply(msg.ID, acp.Raw(map[string]string{"stopReason": "end_turn"}), nil)
+						}
+					})
+				},
+			}}
+
+			startClient := func() (*acp.Peer, func(string, any) (acp.Object, *acp.Error), func()) {
+				routerIn, clientOut := io.Pipe()
+				clientIn, routerOut := io.Pipe()
+				client := acp.NewPeer(clientIn, clientOut)
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					_ = session.Serve(ctx, routerIn, routerOut, list, "codex", store, session.Options{
+						Archive:  true,
+						Sessions: registry,
+					})
+				}()
+				go func() { _ = client.Read(func(acp.Message) {}) }()
+				call := func(method string, params any) (acp.Object, *acp.Error) {
+					reply, err := client.Call(ctx, method, acp.Raw(params))
+					if err != nil {
+						return nil, err
+					}
+					return acp.Decode[acp.Object](reply), nil
+				}
+				if _, err := call("initialize", map[string]int{"protocolVersion": 1}); err != nil {
+					t.Fatalf("initialize: %+v", err)
+				}
+				cleanup := func() {
+					_ = clientOut.Close()
+					_ = clientIn.Close()
+					<-done
+				}
+				return client, call, cleanup
+			}
+
+			client1, call1, close1 := startClient()
+			defer close1()
+			created, err := call1("session/new", map[string]any{"cwd": cwd, "mcpServers": []any{}})
+			if err != nil {
+				t.Fatalf("session/new: %+v", err)
+			}
+			sid := acp.Decode[string](created["sessionId"])
+
+			client2, call2, close2 := startClient()
+			defer close2()
+
+			if tc.blockOldPrompt {
+				inFlightErr := make(chan *acp.Error, 1)
+				go func() {
+					_, pErr := client1.Call(ctx, "session/prompt", acp.Raw(map[string]any{
+						"sessionId": sid,
+						"prompt":    []any{map[string]string{"type": "text", "text": "slow prompt"}},
+					}))
+					inFlightErr <- pErr
+				}()
+				select {
+				case <-promptStarted:
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for in-flight prompt")
+				}
+
+				// Invalid session/load must fail without detaching client1's active session.
+				if _, loadErr := call2("session/load", map[string]any{
+					"sessionId": sid, "cwd": filepath.Dir(cwd), "mcpServers": []any{},
+				}); loadErr == nil || loadErr.Code != -32602 {
+					t.Fatalf("invalid load error = %+v, want -32602", loadErr)
+				}
+
+				if _, loadErr := call2("session/load", map[string]any{
+					"sessionId": sid, "cwd": cwd, "mcpServers": []any{},
+				}); loadErr != nil {
+					t.Fatalf("reconnect session/load failed: %+v", loadErr)
+				}
+
+				select {
+				case pErr := <-inFlightErr:
+					if pErr == nil {
+						t.Fatal("expected displaced in-flight prompt to fail")
+					}
+				case <-ctx.Done():
+					t.Fatal("timed out waiting for displaced prompt to exit")
+				}
+			} else {
+				// Persist binding first via one prompt on client1.
+				if _, pErr := call1("session/prompt", map[string]any{
+					"sessionId": sid,
+					"prompt":    []any{map[string]string{"type": "text", "text": "first turn"}},
+				}); pErr != nil {
+					t.Fatalf("client1 prompt: %+v", pErr)
+				}
+
+				// Invalid load on client2 must leave client1 attached.
+				if _, loadErr := call2("session/load", map[string]any{
+					"sessionId": sid, "cwd": filepath.Dir(cwd), "mcpServers": []any{},
+				}); loadErr == nil || loadErr.Code != -32602 {
+					t.Fatalf("invalid load error = %+v, want -32602", loadErr)
+				}
+				if _, pErr := call1("session/prompt", map[string]any{
+					"sessionId": sid,
+					"prompt":    []any{map[string]string{"type": "text", "text": "still attached"}},
+				}); pErr != nil {
+					t.Fatalf("client1 prompt after rejected load: %+v", pErr)
+				}
+
+				// Valid load on client2 detaches client1 and takes over the session.
+				if _, loadErr := call2("session/load", map[string]any{
+					"sessionId": sid, "cwd": cwd, "mcpServers": []any{},
+				}); loadErr != nil {
+					t.Fatalf("reconnect session/load failed: %+v", loadErr)
+				}
+			}
+
+			// Old client can no longer mutate the detached session.
+			if _, pErr := call1("session/prompt", map[string]any{
+				"sessionId": sid,
+				"prompt":    []any{map[string]string{"type": "text", "text": "stale client"}},
+			}); pErr == nil || !strings.Contains(pErr.Message, "load the session successfully") {
+				t.Fatalf("stale client prompt error = %+v, want detached error", pErr)
+			}
+
+			// New client owns the session and can send prompts.
+			if _, pErr := call2("session/prompt", map[string]any{
+				"sessionId": sid,
+				"prompt":    []any{map[string]string{"type": "text", "text": "after reconnect"}},
+			}); pErr != nil {
+				t.Fatalf("client2 prompt: %+v", pErr)
+			}
+			_ = client2
+
+			// Client1 can also reclaim the session back later via session/load.
+			if _, loadErr := call1("session/load", map[string]any{
+				"sessionId": sid, "cwd": cwd, "mcpServers": []any{},
+			}); loadErr != nil {
+				t.Fatalf("reclaim back to client1 failed: %+v", loadErr)
+			}
+		})
+	}
+}

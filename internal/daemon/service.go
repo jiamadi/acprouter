@@ -52,6 +52,7 @@ func ServeBackends(ctx context.Context, socket string, store session.Store, defa
 		pooled[i] = instance.Definition()
 	}
 	options.KeepBackendsWarm = true
+	options.Sessions = &session.Registry{}
 	options.ModelCatalog = func(id string) json.RawMessage {
 		if instance := shared[id]; instance != nil {
 			return instance.Catalog()

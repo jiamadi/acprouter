@@ -44,13 +44,13 @@ func (s *session) isStarted() bool {
 func (s *session) hasReleaseRecord() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	return s.releaseRecord != nil
+	return s.attached
 }
 
 func (s *session) isAttached() bool {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
-	return s.router.store == "" || s.releaseRecord != nil
+	return s.router.store == "" || s.attached
 }
 
 func (s *session) syncActiveConfig(backendID string, snapshot json.RawMessage, modelOpts map[string]bool) {
@@ -73,7 +73,7 @@ func (s *session) tryDeferOption(id json.RawMessage, method string, params acp.O
 		s.stateMu.Unlock()
 		return false
 	}
-	if s.router.store != "" && s.releaseRecord == nil {
+	if s.router.store != "" && !s.attached {
 		s.stateMu.Unlock()
 		s.router.front.Reply(id, nil, acp.Failure(-32602, "load the session successfully before changing it"))
 		return true
@@ -218,7 +218,7 @@ func (s *session) finishPending(init acp.Object, allowApply bool) (bool, []acp.M
 	var lastConfig json.RawMessage
 	for {
 		s.stateMu.Lock()
-		if !allowApply || len(s.pending) == 0 || s.router.ctx.Err() != nil {
+		if !allowApply || len(s.pending) == 0 || s.ctx.Err() != nil {
 			s.pending = nil
 			s.busy = false
 			s.stateMu.Unlock()
@@ -230,7 +230,7 @@ func (s *session) finishPending(init acp.Object, allowApply bool) (bool, []acp.M
 
 		appliedAny = true
 		for _, item := range batch {
-			if s.router.ctx.Err() != nil {
+			if s.ctx.Err() != nil {
 				break
 			}
 			res, err, reqPublish := s.request(item.method, item.params, init)

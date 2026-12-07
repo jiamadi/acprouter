@@ -130,7 +130,7 @@ func (s *session) prompt(b *connection, params acp.Object, userText string, orig
 		apply := err == nil && !t.cancelled && acp.Decode[string](acp.Decode[acp.Object](result)["stopReason"]) != "cancelled"
 		t.mu.Unlock()
 		if reviewErr := b.review.Finish(reviewTurn, apply, func(path, content string) error {
-			ctx, cancel := context.WithTimeout(s.router.ctx, 30*time.Second)
+			ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
 			defer cancel()
 			_, rpcErr := s.router.front.Call(ctx, "fs/write_text_file", acp.Raw(map[string]string{
 				"sessionId": s.id, "path": path, "content": content,

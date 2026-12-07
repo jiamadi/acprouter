@@ -77,7 +77,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 			key = s.id + "\x00" + spec.ID
 		}
 		var err error
-		workspace, err = review.OpenKeyed(s.router.ctx, cwd, key)
+		workspace, err = review.OpenKeyed(s.ctx, cwd, key)
 		if err != nil {
 			return nil, nil, acp.Failure(-32603, err.Error())
 		}
@@ -87,7 +87,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 		capabilities["terminal"] = acp.Raw(false)
 		init["clientCapabilities"] = acp.Raw(capabilities)
 	}
-	process, err := backend.Start(s.router.ctx, cwd, spec)
+	process, err := backend.Start(s.ctx, cwd, spec)
 	if err != nil {
 		closeReview(workspace)
 		log.Printf("backend launch failed session=%s target=%s error=%q", s.id, spec.ID, err.Error())
@@ -111,7 +111,7 @@ func (s *session) openBackend(spec *backend.Definition, init acp.Object, resumeI
 			defer b.reviewUse.Unlock()
 			closeReview(workspace)
 		}()
-		if err := process.Serve(func(msg acp.Message) { s.fromBackend(b, msg) }); err != nil && s.router.ctx.Err() == nil {
+		if err := process.Serve(func(msg acp.Message) { s.fromBackend(b, msg) }); err != nil && s.ctx.Err() == nil {
 			if !errors.Is(err, io.EOF) && !errors.Is(err, io.ErrClosedPipe) && !errors.Is(err, os.ErrClosed) {
 				log.Printf("%s: %v", spec.Name, err)
 			}

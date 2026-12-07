@@ -62,6 +62,7 @@ type Options struct {
 	// Hidden tool calls do not create tool cards unless they later require user approval, in which case the card is revealed first.
 	HideTools    []string
 	ModelCatalog func(string) json.RawMessage
+	Sessions     *Registry
 }
 
 // Serve drives one ACP client connection and owns all active sessions on that connection.
