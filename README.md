@@ -44,9 +44,10 @@ Each provider reuses its own existing local login and credentials.
 
 ### Prerequisites
 
+- **OS**: **Linux** (native) or **Windows via WSL2** (real Linux kernel inside WSL2). **macOS** and **native Windows** (`.exe`) are **not yet supported** (`internal/review` currently depends on Linux `/dev/fuse`, `fusermount3`, and Linux `go-fuse` bindings)
 - **Go 1.26+**, **Make**, and [Zed](https://zed.dev/docs/ai/external-agents) (or another ACP v1 client)
 - At least one supported backend CLI installed and authenticated
-- *(Optional, for FUSE Review)* Linux with `/dev/fuse` and `fusermount3`
+- *(Optional, for FUSE Review)* `/dev/fuse` accessible and `fusermount3` installed (e.g. `sudo apt install fuse3` on Ubuntu/Debian/WSL2; see [FUSE Review Guide](docs/fuse-review.md) for WSL2 setup)
 
 ### 1. Build
 
@@ -132,6 +133,7 @@ flowchart LR
 
 ## Roadmap
 
+- [ ] **macOS & native Windows support**: Decouple Linux `go-fuse` build constraints so standard (non-Review) mode builds and runs on macOS/Windows, and implement macOS Review isolation (e.g. APFS `clonefile` + change sync or embedded loopback NFSv3 without requiring macFUSE) as well as native Windows path bridging / sandbox fallback.
 - [ ] **Review mount reclamation & 7-day draft retention**: Persist unapplied text diffs, file baselines, and deletion records after disconnect; unmount temporary overlays cleanly; recover orphaned mounts on startup and expire stale drafts after 7 days.
 - [ ] **Review FUSE lookup & path-resolution optimization**: Switch `cowNode.Lookup` hot path to `RLock` (upgrading only on new child creation or copy-up promotion) and short-circuit `resolveLocked` to `lower` once an ancestor directory is absent in `upper`.
 - [ ] **WorkBuddy shared skills**: Discover user-invocable skills in `~/.agents/skills/` and register them in Zed's slash menu.

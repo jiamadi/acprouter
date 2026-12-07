@@ -4,18 +4,31 @@
 
 FUSE Review lets agents edit files and run commands inside a per-session in-process Linux FUSE copy-on-write mount, then sends plain text diffs back to Zed's **Review Changes** panel at the end of each turn instead of modifying your real workspace directly.
 
-## 1. Prerequisites
+## 1. Prerequisites & Platform Support
 
-- Linux with `/dev/fuse` accessible to the user running `acp-router daemon`
-- `fusermount3` installed and on `PATH`
+- Linux (or **Windows via WSL2**) with `/dev/fuse` accessible to the user running `acp-router daemon`
+- `fusermount3` installed and on `PATH` (`sudo apt install fuse3` on Ubuntu/Debian)
 - An ACP client declaring `fs.writeTextFile` (Zed enables this)
 
-Verify on the daemon machine:
+Verify on the Linux / WSL2 machine running `daemon`:
 
 ```sh
 ls -l /dev/fuse
 command -v fusermount3
 ```
+
+### Platform Matrix
+
+- **Linux**: Natively supported.
+- **Windows (via WSL2)**: Supported inside WSL2 (which ships a real Linux kernel with `/dev/fuse`). Recommended setup:
+  1. Enable WSL2 in an elevated Windows PowerShell (`wsl --install`, reboot, and open your WSL2 distro such as Ubuntu).
+  2. Inside WSL2, install `fuse3` (`sudo apt update && sudo apt install -y fuse3`), Go, and your backend CLIs (`codex`, `claude`, `cursor`, etc.).
+  3. Keep repositories inside the **WSL2 Linux filesystem** (e.g. `~/code/repo`) rather than `/mnt/c/...` to avoid 9P performance penalties and NTFS permission/locking differences.
+  4. Build and run `acp-router daemon` inside WSL2, and open the repository from Windows Zed via **Zed WSL Remote** (direct native-Windows `C:\...` folders bridged with `wsl.exe` without WSL Remote are not currently supported because Windows ↔ `/mnt/<drive>` path translation is not implemented).
+- **macOS & native Windows**: **Not currently supported.**
+  - **macOS** has no built-in `/dev/fuse` (third-party macFUSE requires kernel extension approval; driverless alternatives such as APFS `clonefile` or an in-process loopback NFSv3 mount are tracked on the roadmap).
+  - **Native Windows** lacks POSIX `/dev/fuse` (ProjFS / WinFsp / sandbox alternatives are not implemented).
+  - Currently `internal/review` also uses Linux-specific `go-fuse/v2` and syscall bindings directly, so cross-compiling macOS/Windows binaries is not supported yet.
 
 ## 2. Enabling Review Mode
 

@@ -4,18 +4,31 @@
 
 FUSE Review 模式基于内嵌 Linux FUSE 写时复制文件系统为每次会话提供隔离工作区：未修改的读取零缓存直通真实工作区，Agent 的读写和命令执行只落入临时 `upper` 层，回合结束后再由路由器提取文本改动，通过 `fs/write_text_file` 交给 Zed 的 **Review Changes** 面板审核，而不会直接改坏真实工作区。
 
-## 1. 环境要求
+## 1. 环境要求与平台支持
 
-- 运行 `acp-router daemon` 的机器为 Linux，且当前用户可访问 `/dev/fuse`
-- 已安装 `fusermount3` 并在 `PATH` 中
+- 运行 `acp-router daemon` 的机器为 **Linux** 或 **Windows WSL2**，且当前用户可访问 `/dev/fuse`
+- 已安装 `fusermount3` 并在 `PATH` 中（Ubuntu / Debian 可运行 `sudo apt install fuse3`）
 - ACP 客户端声明了 `fs.writeTextFile` 能力（Zed 默认支持）
 
-在 daemon 所在机器检查：
+在 daemon 所在的 Linux / WSL2 环境检查：
 
 ```sh
 ls -l /dev/fuse
 command -v fusermount3
 ```
+
+### 各平台支持现状
+
+- **Linux**：原生完整支持。
+- **Windows（通过 WSL2 使用）**：支持在 WSL2 内部直接运行（WSL2 内置真 Linux 内核与 `/dev/fuse`）。推荐使用步骤：
+  1. 在 Windows 管理员 PowerShell 中运行 `wsl --install`（按提示重启后进入 Ubuntu 等 WSL2 发行版）。
+  2. 在 WSL2 终端安装 `fuse3`（`sudo apt update && sudo apt install -y fuse3`）、Go 以及所需后端 CLI（如 `codex`、`claude`、`cursor` 等）。
+  3. 代码仓库请放在 **WSL2 的 Linux 目录**（例如 `~/code/repo`），不要放在 `/mnt/c/...`，以免经由 9P 访问 NTFS 带来明显性能损耗以及权限/文件锁差异。
+  4. 在 WSL2 内编译并启动 `acp-router`，然后用 Windows 版 Zed 通过 **WSL Remote** 打开该 WSL2 目录（暂不支持在未走 WSL Remote 时用 Windows 本机打开 `C:\...` 目录并跨 `wsl.exe` 调用，因为当前未实现 `C:\` ↔ `/mnt/<drive>` 路径双向改写）。
+- **macOS 与纯原生 Windows**：**当前暂不支持。**
+  - **macOS** 不自带 `/dev/fuse`（使用 `macFUSE` 需手动安装并放开内核扩展安全策略；免驱动的 APFS `clonefile` 或内嵌本地 NFSv3 环回挂载方案已列入 TODO，尚未实现）。
+  - **纯原生 Windows** 没有 POSIX `/dev/fuse`（ProjFS / WinFsp / 沙盒副本方案尚未实现）。
+  - 同时当前 `internal/review` 直接引用了 `go-fuse/v2` 与 Linux 系统调用，未做非 Linux 编译隔离，因此暂不支持直接编译 macOS / Windows 二进制。
 
 ## 2. 启用方式
 
