@@ -192,7 +192,7 @@ func TestFinishDetectsExternalGitConflictAndCancelledTurn(t *testing.T) {
 
 func TestOpenGitAddCommitAndRefreshInOverlay(t *testing.T) {
 	if err := review.Check(); err != nil {
-		t.Skipf("fuse-overlayfs unavailable: %v", err)
+		t.Skipf("review workspace unavailable: %v", err)
 	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git binary unavailable")
@@ -631,7 +631,7 @@ func TestFinishHandlesConcurrentTextWrite(t *testing.T) {
 
 func TestOpenKeyedDeterministicAndFallback(t *testing.T) {
 	if err := review.Check(); err != nil {
-		t.Skipf("fuse-overlayfs unavailable: %v", err)
+		t.Skipf("review workspace unavailable: %v", err)
 	}
 
 	realDir := t.TempDir()
@@ -697,7 +697,7 @@ func TestOpenKeyedDeterministicAndFallback(t *testing.T) {
 
 func TestOpenKeyedCleansStaleDirectory(t *testing.T) {
 	if err := review.Check(); err != nil {
-		t.Skipf("fuse-overlayfs unavailable: %v", err)
+		t.Skipf("review workspace unavailable: %v", err)
 	}
 
 	realDir := t.TempDir()
@@ -917,13 +917,18 @@ func TestBeginRefreshesExternalWorkspaceEdits(t *testing.T) {
 	grpcReal := filepath.Join(real, "pkg", "grpc.go")
 	goneReal := filepath.Join(real, "gone.go")
 	keptReal := filepath.Join(real, "kept.go")
+	roReal := filepath.Join(real, "readonly.txt")
 	writeFile(grpcReal, "old grpc\n")
 	writeFile(goneReal, "will be deleted\n")
 	writeFile(keptReal, "original kept\n")
+	writeFile(roReal, "ro v1\n")
+	if err := os.Chmod(roReal, 0444); err != nil {
+		t.Fatal(err)
+	}
 
 	w := openWorkspace(t, real)
 
-	// Turn 1: read lower files through the FUSE mount to populate fuse-overlayfs caches,
+	// Turn 1: read lower files through the FUSE mount before modifying them externally,
 	// and produce a conflict on kept.go so its isolated upper copy is preserved (not marked for refresh).
 	turn1, err := w.Begin()
 	if err != nil {
@@ -946,6 +951,13 @@ func TestBeginRefreshesExternalWorkspaceEdits(t *testing.T) {
 
 	// Simulate external editor/git changes directly in the real workspace between turns.
 	writeFile(grpcReal, "new grpc v1\n")
+	if err := os.Chmod(roReal, 0644); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(roReal, "ro v2\n")
+	if err := os.Chmod(roReal, 0444); err != nil {
+		t.Fatal(err)
+	}
 	writeFile(filepath.Join(real, "added", "new.go"), "package added\n")
 	if err := os.Remove(goneReal); err != nil {
 		t.Fatal(err)
@@ -958,6 +970,9 @@ func TestBeginRefreshesExternalWorkspaceEdits(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(w.Mount, "pkg", "grpc.go")); err != nil || string(data) != "new grpc v1\n" {
 		t.Fatalf("turn2 grpc.go = %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "readonly.txt")); err != nil || string(data) != "ro v2\n" {
+		t.Fatalf("turn2 readonly.txt = %q, %v", data, err)
 	}
 	if data, err := os.ReadFile(filepath.Join(w.Mount, "added", "new.go")); err != nil || string(data) != "package added\n" {
 		t.Fatalf("turn2 added/new.go = %q, %v", data, err)
@@ -1158,5 +1173,401 @@ func TestFinishMergesConcurrentNonOverlappingEdits(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Join(repo, "conflict.txt")); err != nil || string(data) != "user line\n" {
 		t.Fatalf("real conflict.txt modified: %q, %v", data, err)
+	}
+}
+
+func TestMountSeesMidTurnRealChangesLive(t *testing.T) {
+	real := t.TempDir()
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(filepath.Join(real, "same_size.txt"), "AAAA")
+	write(filepath.Join(real, "grow.txt"), "short")
+	write(filepath.Join(real, "shrink.txt"), "very long initial content")
+	write(filepath.Join(real, "gone.txt"), "delete me")
+	write(filepath.Join(real, "kept.txt"), "base")
+	write(filepath.Join(real, "swap"), "was a file")
+	write(filepath.Join(real, "swapdir", "old.txt"), "dir entry")
+	if err := os.Symlink("target-v1", filepath.Join(real, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := exec.LookPath("git"); err == nil {
+		cmd := exec.Command("git", "-C", real, "init", "-b", "main")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git init: %v: %s", err, out)
+		}
+	}
+
+	w := openWorkspace(t, real)
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Prime lookups, open/reads, readdir, readlink, and negative lookup mid-turn.
+	for _, rel := range []string{"same_size.txt", "grow.txt", "shrink.txt", "gone.txt", "swap"} {
+		if _, err := os.ReadFile(filepath.Join(w.Mount, rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := os.ReadDir(w.Mount); err != nil {
+		t.Fatal(err)
+	}
+	if target, err := os.Readlink(filepath.Join(w.Mount, "link")); err != nil || target != "target-v1" {
+		t.Fatalf("initial readlink = %q, %v", target, err)
+	}
+	if _, err := os.Stat(filepath.Join(w.Mount, "added", "sub", "new.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected ENOENT before creation, got %v", err)
+	}
+
+	// Isolate one file in upper; its upper copy must stay shadowed even if real changes.
+	write(filepath.Join(w.Mount, "kept.txt"), "agent overlay\n")
+
+	// Mutate real workspace externally DURING the same turn (no Begin in between).
+	write(filepath.Join(real, "same_size.txt"), "ZZZZ")
+	write(filepath.Join(real, "grow.txt"), "now much longer than before")
+	write(filepath.Join(real, "shrink.txt"), "tiny")
+	if err := os.Remove(filepath.Join(real, "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(real, "added", "sub", "new.txt"), "live addition")
+	if err := os.Remove(filepath.Join(real, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("target-v2", filepath.Join(real, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(real, "swap")); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(real, "swap", "inside.txt"), "now a dir")
+	if err := os.RemoveAll(filepath.Join(real, "swapdir")); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(real, "swapdir"), "now a file")
+	write(filepath.Join(real, "kept.txt"), "agent overlay\n")
+	if _, err := os.Stat(filepath.Join(real, ".git")); err == nil {
+		write(filepath.Join(real, ".git", "FETCH_HEAD"), "1111111111111111111111111111111111111111\tbranch 'main'\n")
+	}
+
+	checkRead := func(rel, want string) {
+		t.Helper()
+		got, err := os.ReadFile(filepath.Join(w.Mount, rel))
+		if err != nil {
+			t.Fatalf("read %s mid-turn: %v", rel, err)
+		}
+		if string(got) != want {
+			t.Fatalf("read %s = %q, want %q", rel, got, want)
+		}
+	}
+	checkRead("same_size.txt", "ZZZZ")
+	checkRead("grow.txt", "now much longer than before")
+	checkRead("shrink.txt", "tiny")
+	checkRead(filepath.Join("added", "sub", "new.txt"), "live addition")
+	checkRead(filepath.Join("swap", "inside.txt"), "now a dir")
+	checkRead("swapdir", "now a file")
+	if _, err := os.Lstat(filepath.Join(w.Mount, "gone.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected gone.txt removed mid-turn, got %v", err)
+	}
+	if target, err := os.Readlink(filepath.Join(w.Mount, "link")); err != nil || target != "target-v2" {
+		t.Fatalf("mid-turn readlink = %q, %v", target, err)
+	}
+	if _, err := os.Stat(filepath.Join(real, ".git")); err == nil {
+		checkRead(filepath.Join(".git", "FETCH_HEAD"), "1111111111111111111111111111111111111111\tbranch 'main'\n")
+	}
+	if err := w.Finish(turn, true, func(path, content string) error {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(path, []byte(content), 0644)
+	}); err != nil {
+		t.Fatalf("Finish after external mid-turn updates failed: %v", err)
+	}
+}
+
+func TestOverlayCopyOnWriteIsolationAndOperations(t *testing.T) {
+	real := t.TempDir()
+	write := func(path, content string, perm fs.FileMode) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), perm); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	write(filepath.Join(real, "append.txt"), "hello", 0640)
+	write(filepath.Join(real, "dir", "old.txt"), "lower child", 0644)
+	write(filepath.Join(real, "mvdir", "one.txt"), "from lower", 0644)
+	write(filepath.Join(real, "exec.sh"), "#!/bin/sh\necho ok-from-mount\n", 0755)
+
+	w := openWorkspace(t, real)
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Open with O_APPEND must preserve lower content, append inside upper, and preserve mode.
+	appendMount := filepath.Join(w.Mount, "append.txt")
+	f, err := os.OpenFile(appendMount, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(" world\n"); err != nil {
+		_ = f.Close()
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(appendMount); err != nil || string(got) != "hello world\n" {
+		t.Fatalf("append mount = %q, %v", got, err)
+	}
+	if info, err := os.Stat(appendMount); err != nil || info.Mode().Perm() != 0640 {
+		t.Fatalf("append mode = %v, %v", info, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(real, "append.txt")); err != nil || string(got) != "hello" {
+		t.Fatalf("real append.txt leaked: %q, %v", got, err)
+	}
+
+	// Remove and recreate a directory: old lower children must stay opaque-hidden.
+	dirMount := filepath.Join(w.Mount, "dir")
+	if err := os.RemoveAll(dirMount); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dirMount, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(dirMount, "fresh.txt"), "upper only", 0644)
+	if _, err := os.Lstat(filepath.Join(dirMount, "old.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected old.txt hidden behind opaque dir, got %v", err)
+	}
+
+	// Rename a merged directory containing both lower and upper files.
+	mvMount := filepath.Join(w.Mount, "mvdir")
+	write(filepath.Join(mvMount, "two.txt"), "from upper", 0644)
+	renamedMount := filepath.Join(w.Mount, "mvdir2")
+	if err := os.Rename(mvMount, renamedMount); err != nil {
+		t.Fatalf("rename merged dir: %v", err)
+	}
+	if _, err := os.Lstat(mvMount); !os.IsNotExist(err) {
+		t.Fatalf("old mvdir still visible: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(renamedMount, "one.txt")); err != nil || string(got) != "from lower" {
+		t.Fatalf("mvdir2/one.txt = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(renamedMount, "two.txt")); err != nil || string(got) != "from upper" {
+		t.Fatalf("mvdir2/two.txt = %q, %v", got, err)
+	}
+
+	// Verify script execution directly from the FUSE mount works cleanly.
+	cmd := exec.Command("./exec.sh")
+	cmd.Dir = w.Mount
+	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "ok-from-mount" {
+		t.Fatalf("exec inside mount = %q, %v", out, err)
+	}
+
+	// Real workspace must still be completely untouched before Finish.
+	if got, err := os.ReadFile(filepath.Join(real, "dir", "old.txt")); err != nil || string(got) != "lower child" {
+		t.Fatalf("real dir/old.txt altered before Finish: %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(real, "mvdir", "one.txt")); err != nil || string(got) != "from lower" {
+		t.Fatalf("real mvdir/one.txt altered before Finish: %q, %v", got, err)
+	}
+	if err := w.Finish(turn, true, func(path, content string) error {
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			return err
+		}
+		return os.WriteFile(path, []byte(content), 0644)
+	}); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(real, "dir", "old.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected dir/old.txt deleted after Finish, got %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(real, "mvdir", "one.txt")); !os.IsNotExist(err) {
+		t.Fatalf("expected mvdir/one.txt deleted after Finish, got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(real, "mvdir2", "one.txt")); err != nil || string(got) != "from lower" {
+		t.Fatalf("real mvdir2/one.txt after Finish = %q, %v", got, err)
+	}
+}
+
+func TestFinishGitStatusAndExternalFetchDuringTurn(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	base := t.TempDir()
+	remote := filepath.Join(base, "remote.git")
+	repo := filepath.Join(base, "repo")
+	peer := filepath.Join(base, "peer")
+
+	gitCmd := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	if out, err := exec.Command("git", "init", "--bare", remote).CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare: %v: %s", err, out)
+	}
+	if out, err := exec.Command("git", "clone", remote, repo).CombinedOutput(); err != nil {
+		t.Fatalf("git clone repo: %v: %s", err, out)
+	}
+	gitCmd(repo, "checkout", "-b", "main")
+	if err := os.WriteFile(filepath.Join(repo, "app.txt"), []byte("v1\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(repo, "add", "app.txt")
+	gitCmd(repo, "commit", "-m", "init")
+	gitCmd(repo, "push", "-u", "origin", "main")
+
+	if out, err := exec.Command("git", "clone", "-b", "main", remote, peer).CombinedOutput(); err != nil {
+		t.Fatalf("git clone peer: %v: %s", err, out)
+	}
+
+	w := openWorkspace(t, repo)
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent edits a file and runs git status inside the mount (refreshing stat cache in upper/.git/index).
+	if err := os.WriteFile(filepath.Join(w.Mount, "app.txt"), []byte("v1\nagent\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	_ = gitCmd(w.Mount, "status", "--short")
+
+	// Peer pushes a new commit and real repo fetches during the open turn (updating real .git/FETCH_HEAD & origin/main).
+	if err := os.WriteFile(filepath.Join(peer, "remote_only.txt"), []byte("from peer\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	gitCmd(peer, "add", "remote_only.txt")
+	gitCmd(peer, "commit", "-m", "peer commit")
+	gitCmd(peer, "push", "origin", "main")
+	gitCmd(repo, "fetch", "origin")
+
+	// Mount sees external FETCH_HEAD & remote ref updates immediately, and Finish must not hit false FETCH_HEAD conflicts.
+	wantHead := gitCmd(repo, "rev-parse", "origin/main")
+	if gotHead := gitCmd(w.Mount, "rev-parse", "origin/main"); gotHead != wantHead {
+		t.Fatalf("mount origin/main = %s, want %s", gotHead, wantHead)
+	}
+	var written string
+	if err := w.Finish(turn, true, func(path, content string) error {
+		written = path + ":" + content
+		return os.WriteFile(path, []byte(content), 0644)
+	}); err != nil {
+		t.Fatalf("Finish after external git fetch failed: %v", err)
+	}
+	if !strings.Contains(written, "agent\n") {
+		t.Fatalf("expected app.txt writeback, got %q", written)
+	}
+}
+
+func TestOverlayConcurrentAccessSpecialPathAndGoTest(t *testing.T) {
+	real := filepath.Join(t.TempDir(), "my, workspace:dir")
+	if err := os.MkdirAll(real, 0755); err != nil {
+		t.Fatal(err)
+	}
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(filepath.Join(real, "go.mod"), "module example.com/cowtest\n\ngo 1.21\n")
+	write(filepath.Join(real, "val_test.go"), "package cowtest\nimport \"testing\"\nfunc TestVal(t *testing.T) { if Val() != 2 { t.Fatalf(\"got %d\", Val()) } }\n")
+	write(filepath.Join(real, "val.go"), "package cowtest\nfunc Val() int { return 1 }\n")
+	write(filepath.Join(real, "shared.txt"), "seed-0")
+
+	w := openWorkspace(t, real)
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Modify val.go in upper and run `go test` directly inside the FUSE mount (exercises compile + exec + mmap).
+	write(filepath.Join(w.Mount, "val.go"), "package cowtest\nfunc Val() int { return 2 }\n")
+	cmd := exec.Command("go", "test", ".")
+	cmd.Dir = w.Mount
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("go test inside mount failed: %v: %s", err, out)
+	}
+
+	// Hammer concurrent readers/writers in mount while externally updating shared.txt in real.
+	errCh := make(chan error, 16)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 1; i <= 40; i++ {
+			if err := os.WriteFile(filepath.Join(real, "shared.txt"), []byte(fmt.Sprintf("seed-%d", i)), 0644); err != nil {
+				errCh <- err
+				return
+			}
+		}
+	}()
+	for g := range 4 {
+		go func(id int) {
+			for i := range 30 {
+				if _, err := os.ReadFile(filepath.Join(w.Mount, "shared.txt")); err != nil {
+					errCh <- err
+					return
+				}
+				name := filepath.Join(w.Mount, fmt.Sprintf("worker-%d-%d.txt", id, i))
+				if err := os.WriteFile(name, []byte("tmp"), 0644); err != nil {
+					errCh <- err
+					return
+				}
+				renamed := filepath.Join(w.Mount, fmt.Sprintf("worker-%d-%d.done", id, i))
+				if err := os.Rename(name, renamed); err != nil {
+					errCh <- err
+					return
+				}
+				if err := os.Remove(renamed); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}(g)
+	}
+	<-done
+	for range 4 {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent mount op failed: %v", err)
+		}
+	}
+	select {
+	case err := <-errCh:
+		t.Fatalf("external writer failed: %v", err)
+	default:
+	}
+
+	// After writer finishes, shared.txt must reflect the final real value live.
+	if got, err := os.ReadFile(filepath.Join(w.Mount, "shared.txt")); err != nil || string(got) != "seed-40" {
+		t.Fatalf("final live shared.txt = %q, %v", got, err)
+	}
+	if err := w.Finish(turn, true, func(path, content string) error {
+		return os.WriteFile(path, []byte(content), 0644)
+	}); err != nil {
+		t.Fatalf("Finish failed: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Join(real, "val.go")); err != nil || !strings.Contains(string(got), "return 2") {
+		t.Fatalf("real val.go = %q, %v", got, err)
 	}
 }

@@ -14,6 +14,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 type Workspace struct {
@@ -22,28 +24,22 @@ type Workspace struct {
 	source      string
 	unmount     string
 	lock        *os.File
-	process     *exec.Cmd
-	done        chan struct{}
-	reapErr     error
+	server      *fuse.Server
 
-	// refresh tracks files that must be synced back into the mount from a previous turn.
-	// lastReal records the previous turn's real-workspace snapshot to detect external edits.
+	// refresh tracks files that must be reconciled in upper on the next turn after Finish.
 	// Accessed only on the turn-handling path, so no lock is needed.
-	refresh  map[string]bool
-	lastReal map[string]fs.FileInfo
+	refresh map[string]bool
 }
 
 // Check verifies the environment prerequisites before enabling Review mode:
-// Linux is required, fuse-overlayfs and fusermount3 must be in PATH, and /dev/fuse must be accessible.
+// Linux is required, fusermount3 must be in PATH, and /dev/fuse must be accessible.
 // Checked at daemon startup and again on every connection that enables Review.
 func Check() error {
 	if runtime.GOOS != "linux" {
 		return errors.New("acprouter review workspaces require Linux")
 	}
-	for _, name := range []string{"fuse-overlayfs", "fusermount3"} {
-		if _, err := exec.LookPath(name); err != nil {
-			return fmt.Errorf("acprouter requires %s in PATH", name)
-		}
+	if _, err := exec.LookPath("fusermount3"); err != nil {
+		return fmt.Errorf("acprouter requires fusermount3 in PATH: %w", err)
 	}
 	device, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
 	if err != nil {
@@ -52,8 +48,8 @@ func Check() error {
 	return device.Close()
 }
 
-// Open creates a one-off overlay mount for the given workspace.
-// The real directory acts as lowerdir, while upper/work live in a temporary directory so agent writes stay in upper.
+// Open creates a one-off copy-on-write overlay mount for the given workspace.
+// The real directory acts as the lower layer, while upper lives in a temporary directory so agent writes stay isolated.
 func Open(ctx context.Context, cwd string) (*Workspace, error) {
 	return openWorkspace(ctx, cwd, "")
 }
@@ -97,55 +93,21 @@ func openWorkspace(ctx context.Context, cwd, key string) (*Workspace, error) {
 			}
 		}
 	}()
-	if _, ok := Relative(real, dir); ok || strings.ContainsAny(real+dir, ",:\\") {
-		return nil, errors.New("workspace and overlay paths must be non-overlapping and contain no comma, colon or backslash")
+	if _, ok := Relative(real, dir); ok {
+		return nil, errors.New("workspace and overlay paths must be non-overlapping")
 	}
-	work := filepath.Join(dir, "work")
-	for _, path := range []string{w.upper, work, w.Mount} {
+	for _, path := range []string{w.upper, w.Mount} {
 		if err := os.MkdirAll(path, 0700); err != nil {
 			return nil, err
 		}
 	}
-	before, err := os.Stat(w.Mount)
+	server, err := mountCOW(w.Mount, real, w.upper)
 	if err != nil {
 		return nil, err
 	}
-	options := "lowerdir=" + real + ",upperdir=" + w.upper + ",workdir=" + work
-	w.process = exec.Command("fuse-overlayfs", "-f", "-o", options, w.Mount)
-	w.process.Stdout = os.Stderr
-	w.process.Stderr = os.Stderr
-	w.process.Env = append(os.Environ(), "FUSE_OVERLAYFS_DISABLE_OVL_WHITEOUT=1")
-	if err := w.process.Start(); err != nil {
-		w.process = nil
-		return nil, err
-	}
-	w.done = make(chan struct{})
-	go func() {
-		w.reapErr = w.process.Wait()
-		close(w.done)
-	}()
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	ticker := time.NewTicker(20 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-w.done:
-			return nil, fmt.Errorf("fuse-overlayfs exited before mount: %v", w.reapErr)
-		case <-ctx.Done():
-			return nil, fmt.Errorf("waiting for fuse-overlayfs mount: %w", ctx.Err())
-		case <-ticker.C:
-			if now, err := os.Stat(w.Mount); err == nil && !os.SameFile(before, now) {
-				lastReal, err := snapshot(w.source, false)
-				if err != nil {
-					return nil, err
-				}
-				w.lastReal = lastReal
-				ready = true
-				return w, nil
-			}
-		}
-	}
+	w.server = server
+	ready = true
+	return w, nil
 }
 
 func prepareMountDir(key, unmount string) (string, *os.File, error) {
@@ -188,12 +150,14 @@ func (w *Workspace) Close() error {
 			w.lock = nil
 		}()
 	}
-	if w.process != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = exec.CommandContext(ctx, w.unmount, "-uz", w.Mount).Run()
-		_ = w.process.Process.Kill()
-		<-w.done
+	if w.server != nil {
+		if err := w.server.Unmount(); err != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			_ = exec.CommandContext(ctx, w.unmount, "-uz", w.Mount).Run()
+			cancel()
+		}
+		w.server.Wait()
+		w.server = nil
 		// Wait until the mount point returns to the parent filesystem before removing the overlay directory,
 		// otherwise removing an active mount leaves behind an uncleaned mount point.
 		parent, err := os.Stat(filepath.Dir(w.Mount))

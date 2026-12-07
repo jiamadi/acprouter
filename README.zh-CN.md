@@ -17,7 +17,7 @@
 - **一个入口，多后端切换**：发送首条消息前按线程选择后端，或在对话过程中直接通过统一模型菜单跨后端切换模型，同时保持稳定的统一 `sessionId`。
 - **常驻服务与共享进程池**：`acp-router daemon` 为每种后端维护一个常驻共享进程（`internal/pool`），跨工作区、跨窗口复用，省去反复冷启动和握手耗时。
 - **会话持久化与跨后端交接**：支持 `reference`（拼接后端原生回放）和 `archive`（本地归档回放）两种历史模式；跨后端切换时自动注入近期未同步对话作为引用上下文。
-- **Linux FUSE Review 隔离模式**：可选为每条会话挂载独立的 `fuse-overlayfs` 工作区（`connect --review`），回合结束后只把普通 UTF-8 文本改动回写到 Zed 的 **Review Changes** 面板审核。
+- **Linux FUSE Review 隔离模式**：可选为每条会话挂载独立的内嵌写时复制 FUSE 工作区（`connect --review`），回合结束后只把普通 UTF-8 文本改动回写到 Zed 的 **Review Changes** 面板审核。
 - **统一审批、工具过滤、图片与 Skill**：统一控制 `ask` / `edit` / `full` 审批层级，按类别隐藏工具卡（`--hide-tools`），原样透传图片附件，并将工作区 `.claude/skills/` 发布为斜杠命令。
 
 <p align="center">
@@ -46,7 +46,7 @@
 
 - **Go 1.26+**、**Make** 和 [Zed](https://zed.dev/docs/ai/external-agents)（或其他 ACP v1 客户端）
 - 至少安装并登录上述一个后端 CLI
-- *（可选，仅 FUSE Review 模式需要）* Linux 环境、可用 `/dev/fuse`、`fuse-overlayfs` 和 `fusermount3`
+- *（可选，仅 FUSE Review 模式需要）* Linux 环境、可用 `/dev/fuse` 和 `fusermount3`
 
 ### 1. 构建
 
@@ -133,6 +133,7 @@ flowchart LR
 ## 待办与规划
 
 - [ ] **Review 挂载回收与草稿保留 7 天**：会话关闭或断线后保存未确认写回的文本改动、基线和删除记录并回收临时挂载；daemon 启动和运行期清理无主挂载，7 天内续聊可恢复草稿，过期自动清理。
+- [ ] **Review FUSE 查找与路径解析性能优化**：将 `cowNode.Lookup` 热路径改为 `RLock`（仅新建子节点或 copy-up 提升时升级写锁），并在上级目录于 `upper` 中不存在时让 `resolveLocked` 直接短路回退到 `lower`。
 - [ ] **WorkBuddy 共享 Skill**：发现 `~/.agents/skills/` 中可手动调用的 Skill 并注册到 Zed 斜杠菜单，支持带参数调用。
 - [ ] **架构整理**：
   - 合并 Review 写回与补丁导出的重复文件基线/内容/权限校验。

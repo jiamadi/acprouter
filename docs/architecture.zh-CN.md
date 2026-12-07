@@ -124,11 +124,12 @@ Zed（ACP 客户端）
 
 | 文件 | 职责 |
 | --- | --- |
-| `workspace.go` | 校验 Linux / `fuse-overlayfs` / `fusermount3` / `/dev/fuse`；`Open` / `OpenKeyed` 管理挂载与清理；拒绝符号链接和特殊文件；限制单文件 8 MiB；排除 `.git`、`node_modules`、`.venv`。 |
+| `fuse.go` | 基于 `go-fuse/v2` 实现内嵌写时复制 FUSE 文件系统：未修改的 lower 读取零缓存直通 `source`，所有写入与 whiteout 隔离在 `upper`。 |
+| `workspace.go` | 校验 Linux / `fusermount3` / `/dev/fuse`；`Open` / `OpenKeyed` 管理挂载与清理；拒绝符号链接和特殊文件；限制单文件 8 MiB；排除 `.git`、`node_modules`、`.venv`。 |
 | `protocol.go` | `ToBackend` / `ToClient` 递归改写任意嵌套 JSON 中的路径（含 `file://` URI 和嵌入路径）；`RewriteText` 处理跨 chunk 流式路径；`FileRequest` 处理 `fs/read_text_file` / `fs/write_text_file`。 |
-| `turn.go` | `Begin` 将真实目录的外部变更刷新进挂载并记录 `real`/`upper`/脏文件基线；`Finish` 对比 `upper`，非重叠文本冲突先三方合并，普通 UTF-8 文本编辑通过 `fs/write_text_file` 回写客户端，删除直接移除真实文件，重叠冲突时导出补丁。 |
+| `turn.go` | `Begin` 清理 `upper` 中待刷新条目并记录 `real`/`upper`/脏文件基线；`Finish` 对比 `upper`，非重叠文本冲突先三方合并，普通 UTF-8 文本编辑通过 `fs/write_text_file` 回写客户端，删除直接移除真实文件，重叠冲突时导出补丁。 |
 | `patch.go` | 在系统临时目录生成统一 diff 补丁供人工 `git apply`。 |
-| `git.go` | `Begin` 时将真实 `.git` 刷新进挂载；`Finish` 时仅对 overlay 中 `.git` 实际发生变动的仓库同步回写。 |
+| `git.go` | `Begin` 时清理残留 `upper/.git` 覆盖以直通真实 `.git`；`Finish` 时仅对 overlay 中 `.git` 实际发生变动的仓库同步回写。 |
 | `device_unix.go` / `device_other.go` | 平台相关的设备判断、目录权限与 `flock` 封装。 |
 
 ### 3.9 `internal/skill/` — 工作区 Skill
@@ -200,4 +201,4 @@ cmd/acp-router
 1. **普通共享池与 Review 隔离的边界**：普通会话共享进程以降低冷启动开销；Review 必须 1 对 1 独立进程，因为工具与子进程依赖操作系统进程 `cwd`。修改连接装配逻辑时不可破坏这一区分。
 2. **历史轮次标记**：跨后端恢复依赖提示词里的 `[acpcli session <id> turn <n>]` 标记，修改提示词构造或回放逻辑时须同步维护 `markPrompt` 与 `indexReplay`。
 3. **Skill 扫描范围与文本块限制**：当前只扫描 `<cwd>/.claude/skills`（未扫 `~/.agents/skills`），且 `expandSkill` 只检查第一个文本块。
-4. **测试约定**：使用 `make test` 运行竞态检测；真实 FUSE 挂载用例需要 Linux、可用 `/dev/fuse`、`fuse-overlayfs` 和 `fusermount3`。
+4. **测试约定**：使用 `make test` 运行竞态检测；真实 FUSE 挂载用例需要 Linux、可用 `/dev/fuse` 和 `fusermount3`。

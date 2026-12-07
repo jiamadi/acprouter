@@ -2,19 +2,19 @@
 
 [English](fuse-review.md) | [简体中文](fuse-review.zh-CN.md)
 
-FUSE Review 模式基于 Linux `fuse-overlayfs` 为每次会话提供隔离工作区：Agent 的读写和命令执行只落入临时 `upper` 层，回合结束后再由路由器提取文本改动，通过 `fs/write_text_file` 交给 Zed 的 **Review Changes** 面板审核，而不会直接改坏真实工作区。
+FUSE Review 模式基于内嵌 Linux FUSE 写时复制文件系统为每次会话提供隔离工作区：未修改的读取零缓存直通真实工作区，Agent 的读写和命令执行只落入临时 `upper` 层，回合结束后再由路由器提取文本改动，通过 `fs/write_text_file` 交给 Zed 的 **Review Changes** 面板审核，而不会直接改坏真实工作区。
 
 ## 1. 环境要求
 
 - 运行 `acp-router daemon` 的机器为 Linux，且当前用户可访问 `/dev/fuse`
-- 已安装 `fuse-overlayfs` 和 `fusermount3` 并在 `PATH` 中
+- 已安装 `fusermount3` 并在 `PATH` 中
 - ACP 客户端声明了 `fs.writeTextFile` 能力（Zed 默认支持）
 
 在 daemon 所在机器检查：
 
 ```sh
 ls -l /dev/fuse
-command -v fuse-overlayfs fusermount3
+command -v fusermount3
 ```
 
 ## 2. 启用方式

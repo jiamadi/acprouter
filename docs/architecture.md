@@ -124,11 +124,12 @@ See [FUSE Review Guide](fuse-review.md) for user-facing details.
 
 | File | Responsibility |
 | --- | --- |
-| `workspace.go` | Checks Linux/`fuse-overlayfs`/`fusermount3`/`/dev/fuse`; manages `Open` / `OpenKeyed` mounts and cleanup; rejects symlinks/special files; enforces 8 MiB text limit; excludes `.git`, `node_modules`, `.venv`. |
+| `fuse.go` | Implements the in-process copy-on-write FUSE filesystem via `go-fuse/v2`: live zero-cache lower reads from `source`, isolated writes/whiteouts in `upper`. |
+| `workspace.go` | Checks Linux/`fusermount3`/`/dev/fuse`; manages `Open` / `OpenKeyed` mounts and cleanup; rejects symlinks/special files; enforces 8 MiB text limit; excludes `.git`, `node_modules`, `.venv`. |
 | `protocol.go` | Recursively rewrites paths (including `file://` URIs and embedded paths) via `ToBackend` / `ToClient`; handles `RewriteText` across streaming chunks and `FileRequest` (`fs/read_text_file` / `fs/write_text_file`). |
-| `turn.go` | `Begin` refreshes external workspace changes into the mount and captures `real`/`upper`/dirty baselines; `Finish` diffs `upper`, auto-merges non-overlapping text conflicts, sends UTF-8 edits via `fs/write_text_file`, removes deleted files directly, and exports patches on overlapping conflicts. |
+| `turn.go` | `Begin` reconciles `refresh` entries out of `upper` and captures `real`/`upper`/dirty baselines; `Finish` diffs `upper`, auto-merges non-overlapping text conflicts, sends UTF-8 edits via `fs/write_text_file`, removes deleted files directly, and exports patches on overlapping conflicts. |
 | `patch.go` | Generates unified diff patches in the system temp dir for manual `git apply`. |
-| `git.go` | Refreshes `.git` into the mount on `Begin`, and syncs `.git` updates back on `Finish` only for repositories whose `.git` actually changed in the overlay. |
+| `git.go` | Clears stale `upper/.git` overrides on `Begin`, and syncs `.git` updates back on `Finish` only for repositories whose `.git` actually changed in the overlay. |
 | `device_unix.go` / `device_other.go` | Platform helpers for device comparison, directory permissions, and `flock`. |
 
 ### 3.9 `internal/skill/` — Workspace Skills
@@ -200,4 +201,4 @@ Invariants:
 1. **Standard pools vs. Review isolation**: Standard sessions share one backend process per provider to eliminate cold-start latency; Review sessions require dedicated per-session processes because backend tools inherit process `cwd`. Preserve this separation when editing connection wiring.
 2. **History turn markers**: Cross-backend session restoration relies on `[acpcli session <id> turn <n>]` markers injected in `markPrompt` and parsed by `indexReplay`.
 3. **Skill discovery & syntax**: Currently only `<cwd>/.claude/skills` is scanned (not `~/.agents/skills`), and `expandSkill` inspects only the first text block.
-4. **Testing**: Run `make test` (`go test -race ./...`). Live FUSE mount tests require Linux, `/dev/fuse`, `fuse-overlayfs`, and `fusermount3`.
+4. **Testing**: Run `make test` (`go test -race ./...`). Live FUSE mount tests require Linux, `/dev/fuse`, and `fusermount3`.

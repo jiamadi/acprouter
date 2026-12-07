@@ -173,7 +173,7 @@ func (w *Workspace) beginGit(real map[string]fs.FileInfo) (map[string]gitTurn, m
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		if err := repo.refreshGit(realGit); err != nil {
+		if err := repo.refreshGit(); err != nil {
 			return nil, nil, nil, fmt.Errorf("refresh %s: %w", filepath.Join(rel, ".git"), err)
 		}
 		upperGit, err := snapshotGit(filepath.Join(repo.upper, ".git"))
@@ -242,131 +242,12 @@ func (w *Workspace) finishGit(t *Turn, apply bool) error {
 	return nil
 }
 
-func (w *Workspace) refreshGit(realGit map[string]fs.FileInfo) error {
+func (w *Workspace) refreshGit() error {
 	hasDir, err := hasGitDir(w.source)
 	if err != nil || !hasDir {
 		return err
 	}
-	upperGit, err := snapshotGit(filepath.Join(w.upper, ".git"))
-	if err != nil {
-		return err
-	}
-	if len(upperGit) > 0 {
-		rels := make([]string, 0, len(upperGit))
-		for rel := range upperGit {
-			rels = append(rels, rel)
-		}
-		slices.Sort(rels)
-
-		for _, rel := range rels {
-			target, isOpaque, isWhiteout := whiteoutTarget(rel, upperGit[rel])
-			if !isWhiteout {
-				continue
-			}
-			if isOpaque {
-				if err := w.restoreMissingFromSource(target); err != nil {
-					return err
-				}
-				continue
-			}
-			if err := w.restoreEntryToMount(target); err != nil {
-				return err
-			}
-		}
-		for _, rel := range rels {
-			if _, _, isWhiteout := whiteoutTarget(rel, upperGit[rel]); isWhiteout {
-				continue
-			}
-			realInfo, err := os.Lstat(filepath.Join(w.source, rel))
-			if isMissingPathErr(err) {
-				if _, mErr := os.Lstat(filepath.Join(w.Mount, rel)); mErr == nil {
-					if err := os.RemoveAll(filepath.Join(w.Mount, rel)); err != nil {
-						return err
-					}
-				}
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if err := syncEntryIfDifferent(w.source, w.Mount, rel, realInfo, false); err != nil {
-				return err
-			}
-		}
-	}
-
-	// fuse-overlayfs can hide newly added or updated files in real .git behind cached lower dentries;
-	// diff and copy them explicitly so the agent sees external commits inside the mount.
-	if len(realGit) == 0 {
-		return nil
-	}
-	realRels := make([]string, 0, len(realGit))
-	for rel := range realGit {
-		realRels = append(realRels, rel)
-	}
-	slices.Sort(realRels)
-	for _, rel := range realRels {
-		realInfo := realGit[rel]
-		mountInfo, mountErr := os.Lstat(filepath.Join(w.Mount, rel))
-		if mountErr == nil && upperGit[rel] == nil && isGitObjectPath(rel) &&
-			realInfo.Mode().IsRegular() && mountInfo.Mode().IsRegular() &&
-			realInfo.Size() == mountInfo.Size() {
-			continue
-		}
-		if err := syncEntryIfDifferent(w.source, w.Mount, rel, realInfo, false); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (w *Workspace) restoreMissingFromSource(dirRel string) error {
-	srcDir := filepath.Join(w.source, dirRel)
-	info, err := os.Lstat(srcDir)
-	if isMissingPathErr(err) || (err == nil && !info.IsDir()) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	return filepath.WalkDir(srcDir, func(path string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		sub, err := filepath.Rel(w.source, path)
-		if err != nil {
-			return err
-		}
-		if sub == dirRel {
-			return nil
-		}
-		if _, err := os.Lstat(filepath.Join(w.Mount, sub)); isMissingPathErr(err) {
-			info, err := entry.Info()
-			if err != nil {
-				return err
-			}
-			return syncEntryIfDifferent(w.source, w.Mount, sub, info, false)
-		}
-		return nil
-	})
-}
-
-func (w *Workspace) restoreEntryToMount(target string) error {
-	srcPath := filepath.Join(w.source, target)
-	info, err := os.Lstat(srcPath)
-	if isMissingPathErr(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	if err := syncEntryIfDifferent(w.source, w.Mount, target, info, false); err != nil {
-		return err
-	}
-	if !info.IsDir() {
-		return nil
-	}
-	return w.restoreMissingFromSource(target)
+	return os.RemoveAll(filepath.Join(w.upper, ".git"))
 }
 
 // syncGit copies .git changes made inside the overlay back to the real repository
@@ -743,6 +624,11 @@ func copyFileTruncate(srcPath, dstPath string, perm fs.FileMode) error {
 	defer src.Close()
 
 	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if errors.Is(err, fs.ErrPermission) {
+		if chErr := os.Chmod(dstPath, perm|0200); chErr == nil {
+			dst, err = os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+		}
+	}
 	if err != nil {
 		return err
 	}

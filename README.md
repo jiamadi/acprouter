@@ -17,7 +17,7 @@ Instead of configuring and maintaining separate External Agents for every AI cod
 - **One Agent, Multiple Backends**: Pick the backend per thread before your first prompt, or switch models across backends mid-conversation while keeping a stable unified `sessionId`.
 - **Shared Daemon & Process Pooling**: Long-lived `acp-router daemon` keeps one warm process per backend CLI across workspaces and windows (`internal/pool`), avoiding repeated cold starts.
 - **Persistent Sessions & Cross-Backend Handoff**: Restore chats after restarts via native backend replay (`reference` mode) or local archives (`archive` mode), with automatic quoted context handoff when switching providers.
-- **Linux FUSE Review Mode**: Optionally isolate agent edits inside per-session `fuse-overlayfs` mounts and send plain UTF-8 text diffs back to Zed's **Review Changes** panel (`connect --review`).
+- **Linux FUSE Review Mode**: Optionally isolate agent edits inside per-session copy-on-write FUSE mounts (`go-fuse`) and send plain UTF-8 text diffs back to Zed's **Review Changes** panel (`connect --review`).
 - **Unified Approvals, Tool Filtering, Images & Skills**: Configure `ask` / `edit` / `full` approvals across backends, hide noisy tool cards (`--hide-tools`), pass image attachments verbatim, and publish `.claude/skills/` as slash commands.
 
 <p align="center">
@@ -46,7 +46,7 @@ Each provider reuses its own existing local login and credentials.
 
 - **Go 1.26+**, **Make**, and [Zed](https://zed.dev/docs/ai/external-agents) (or another ACP v1 client)
 - At least one supported backend CLI installed and authenticated
-- *(Optional, for FUSE Review)* Linux with `/dev/fuse`, `fuse-overlayfs`, and `fusermount3`
+- *(Optional, for FUSE Review)* Linux with `/dev/fuse` and `fusermount3`
 
 ### 1. Build
 
@@ -133,6 +133,7 @@ flowchart LR
 ## Roadmap
 
 - [ ] **Review mount reclamation & 7-day draft retention**: Persist unapplied text diffs, file baselines, and deletion records after disconnect; unmount temporary overlays cleanly; recover orphaned mounts on startup and expire stale drafts after 7 days.
+- [ ] **Review FUSE lookup & path-resolution optimization**: Switch `cowNode.Lookup` hot path to `RLock` (upgrading only on new child creation or copy-up promotion) and short-circuit `resolveLocked` to `lower` once an ancestor directory is absent in `upper`.
 - [ ] **WorkBuddy shared skills**: Discover user-invocable skills in `~/.agents/skills/` and register them in Zed's slash menu.
 - [ ] **Architecture cleanup**:
   - Unify duplicate file-baseline/content/permission checks across Review writeback and patch export.

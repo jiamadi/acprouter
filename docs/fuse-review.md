@@ -2,19 +2,19 @@
 
 [English](fuse-review.md) | [简体中文](fuse-review.zh-CN.md)
 
-FUSE Review lets agents edit files and run commands inside a per-session Linux `fuse-overlayfs` mount, then sends plain text diffs back to Zed's **Review Changes** panel at the end of each turn instead of modifying your real workspace directly.
+FUSE Review lets agents edit files and run commands inside a per-session in-process Linux FUSE copy-on-write mount, then sends plain text diffs back to Zed's **Review Changes** panel at the end of each turn instead of modifying your real workspace directly.
 
 ## 1. Prerequisites
 
 - Linux with `/dev/fuse` accessible to the user running `acp-router daemon`
-- `fuse-overlayfs` and `fusermount3` installed and on `PATH`
+- `fusermount3` installed and on `PATH`
 - An ACP client declaring `fs.writeTextFile` (Zed enables this)
 
 Verify on the daemon machine:
 
 ```sh
 ls -l /dev/fuse
-command -v fuse-overlayfs fusermount3
+command -v fusermount3
 ```
 
 ## 2. Enabling Review Mode

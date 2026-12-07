@@ -72,19 +72,6 @@ func (w *Workspace) Begin() (*Turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	if w.lastReal != nil {
-		synced, err := w.syncExternalChanges(real, upper)
-		if err != nil {
-			return nil, err
-		}
-		if synced {
-			upper, err = snapshot(w.upper, true)
-			if err != nil {
-				return nil, err
-			}
-		}
-	}
-	w.lastReal = real
 	git, baseText, baseDirty, err := w.beginGit(real)
 	if err != nil {
 		return nil, err
@@ -93,114 +80,41 @@ func (w *Workspace) Begin() (*Turn, error) {
 }
 
 func (w *Workspace) refreshFile(rel string) error {
-	path := filepath.Join(w.Mount, rel)
-	realInfo, err := os.Lstat(filepath.Join(w.source, rel))
-	if isMissingPathErr(err) {
-		if _, err := os.Lstat(path); isMissingPathErr(err) {
-			delete(w.refresh, rel)
-			return nil
-		} else if err != nil {
+	up := filepath.Join(w.upper, rel)
+	if info, err := os.Lstat(up); err == nil && !info.IsDir() {
+		if err := os.Remove(up); err != nil && !isMissingPathErr(err) {
 			return err
 		}
-		if err := os.Remove(path); err != nil && !isMissingPathErr(err) {
-			return err
-		}
-		delete(w.refresh, rel)
-		return nil
-	}
-	if err != nil {
+	} else if err != nil && !isMissingPathErr(err) {
 		return err
 	}
-	if realInfo.IsDir() {
-		delete(w.refresh, rel)
+	wh := filepath.Join(filepath.Dir(up), ".wh."+filepath.Base(up))
+	if err := os.Remove(wh); err != nil && !isMissingPathErr(err) {
+		return err
 	}
-	return syncEntryIfDifferent(w.source, w.Mount, rel, realInfo, false)
-}
-
-func (w *Workspace) syncExternalChanges(real, upper map[string]fs.FileInfo) (bool, error) {
-	synced := false
-
-	// Process existing/added/modified real entries shallowest-first so parent directories exist before files.
-	realRels := make([]string, 0, len(real))
-	for rel := range real {
-		if rel != "." && !w.refresh[rel] {
-			realRels = append(realRels, rel)
-		}
-	}
-	slices.Sort(realRels)
-	for _, rel := range realRels {
-		cur := real[rel]
-		prev := w.lastReal[rel]
-		if same(prev, cur) {
-			continue
-		}
-		if cur.IsDir() && prev != nil && prev.IsDir() && prev.Mode().Perm() == cur.Mode().Perm() {
-			continue
-		}
-		if hasUpperOverlay(upper, rel) {
-			continue
-		}
-		if err := syncEntryIfDifferent(w.source, w.Mount, rel, cur, false); err != nil {
-			return false, fmt.Errorf("sync %s: %w", rel, err)
-		}
-		if !cur.IsDir() {
-			w.refresh[rel] = true
-		}
-		synced = true
-	}
-
-	// Process externally deleted paths deepest-first (files before directories) using os.Remove
-	// so isolated agent-created files under a removed real directory are preserved.
-	var deleted []string
-	for rel := range w.lastReal {
-		if rel != "." && real[rel] == nil && !w.refresh[rel] {
-			deleted = append(deleted, rel)
-		}
-	}
-	slices.Sort(deleted)
-	for i := len(deleted) - 1; i >= 0; i-- {
-		rel := deleted[i]
-		if hasUpperOverlay(upper, rel) {
-			continue
-		}
-		mountPath := filepath.Join(w.Mount, rel)
-		if _, err := os.Lstat(mountPath); isMissingPathErr(err) {
-			continue
-		} else if err != nil {
-			return false, fmt.Errorf("stat deleted %s: %w", rel, err)
-		}
-		err := os.Remove(mountPath)
-		if err == nil || isMissingPathErr(err) {
-			if err == nil {
-				synced = true
+	if _, err := os.Lstat(filepath.Join(w.source, rel)); err == nil {
+		for dir := filepath.Dir(rel); dir != "." && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+			ancWh := filepath.Join(w.upper, filepath.Dir(dir), ".wh."+filepath.Base(dir))
+			if err := os.Remove(ancWh); err != nil && !isMissingPathErr(err) {
+				return err
 			}
-			continue
+			ancOpq := filepath.Join(w.upper, dir, opaqueMarker)
+			if err := os.Remove(ancOpq); err != nil && !isMissingPathErr(err) {
+				return err
+			}
 		}
-		// Keep directories that still hold isolated upper files.
-		if w.lastReal[rel].IsDir() {
-			continue
-		}
-		return false, fmt.Errorf("remove %s: %w", rel, err)
 	}
-	return synced, nil
+	pruneEmptyUpperDirs(w.upper, filepath.Dir(rel))
+	delete(w.refresh, rel)
+	return nil
 }
 
-func hasUpperOverlay(upper map[string]fs.FileInfo, rel string) bool {
-	if upper[rel] != nil {
-		return true
-	}
-	dir := filepath.Dir(rel)
-	if upper[filepath.Join(dir, ".wh."+filepath.Base(rel))] != nil {
-		return true
-	}
-	for cur := dir; cur != "." && cur != string(filepath.Separator); cur = filepath.Dir(cur) {
-		if upper[cur] != nil ||
-			upper[filepath.Join(cur, ".wh..wh.opq")] != nil ||
-			upper[filepath.Join(filepath.Dir(cur), ".wh."+filepath.Base(cur))] != nil {
-			return true
+func pruneEmptyUpperDirs(root, relDir string) {
+	for dir := relDir; dir != "." && dir != "" && dir != string(filepath.Separator); dir = filepath.Dir(dir) {
+		if err := os.Remove(filepath.Join(root, dir)); err != nil {
+			return
 		}
 	}
-	return upper[".wh..wh.opq"] != nil
 }
 
 // replayMu serializes disk baseline checks and writebacks across Review sessions
@@ -341,6 +255,7 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 	out := data
 	if !same(t.real[rel], current) {
 		if !apply {
+			w.refresh[rel] = true
 			return nil
 		}
 		merged := false

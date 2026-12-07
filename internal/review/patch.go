@@ -19,9 +19,7 @@ func (w *Workspace) splitChanges(t *Turn, upper map[string]fs.FileInfo, changes 
 	for _, rel := range changes {
 		target, opaque, whiteout := whiteoutTarget(rel, upper[rel])
 		switch {
-		case opaque:
-			return nil, nil, fmt.Errorf("cannot export an opaque directory change: %s", rel)
-		case whiteout:
+		case opaque, whiteout:
 			if !filepath.IsLocal(target) || target == "." || excluded(target) {
 				return nil, nil, fmt.Errorf("invalid overlay deletion: %s", rel)
 			}
@@ -29,11 +27,14 @@ func (w *Workspace) splitChanges(t *Turn, upper map[string]fs.FileInfo, changes 
 			if info == nil {
 				continue
 			}
-			if !info.IsDir() {
+			if !opaque && !info.IsDir() {
 				deleted[target] = true
 				continue
 			}
-			// A directory whiteout hides the whole lower subtree. Writeback
+			if !info.IsDir() {
+				return nil, nil, fmt.Errorf("cannot export an opaque directory change: %s", rel)
+			}
+			// A directory whiteout or opaque marker hides the whole lower subtree. Writeback
 			// operates on the original file entries, never on the directory.
 			prefix := target + string(filepath.Separator)
 			for path, entry := range t.real {
