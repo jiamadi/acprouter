@@ -17,7 +17,7 @@
 - **一个入口，多后端切换**：发送首条消息前按线程选择后端，或在对话过程中直接通过统一模型菜单跨后端切换模型，同时保持稳定的统一 `sessionId`。
 - **常驻服务与共享进程池**：`acp-router daemon` 为每种后端维护一个常驻共享进程（`internal/pool`），跨工作区、跨窗口复用，省去反复冷启动和握手耗时。
 - **会话持久化与跨后端交接**：支持 `reference`（拼接后端原生回放）和 `archive`（本地归档回放）两种历史模式；跨后端切换时自动注入近期未同步对话作为引用上下文。
-- **Linux FUSE Review 隔离模式**：可选为每条会话挂载独立的内嵌写时复制 FUSE 工作区（`connect --review`），回合结束后只把普通 UTF-8 文本改动回写到 Zed 的 **Review Changes** 面板审核。
+- **Linux FUSE Review 隔离模式**：可选为每条会话挂载独立的内嵌写时复制 FUSE 工作区（`go-fuse`，`connect --review`），未修改读取零缓存直通真实目录，回合结束后只把普通 UTF-8 文本改动回写到 Zed 的 **Review Changes** 面板审核。
 - **统一审批、工具过滤、图片与 Skill**：统一控制 `ask` / `edit` / `full` 审批层级，按类别隐藏工具卡（`--hide-tools`），原样透传图片附件，并将工作区 `.claude/skills/` 发布为斜杠命令。
 
 <p align="center">
@@ -112,9 +112,9 @@ flowchart LR
     Router --> Store["会话注册表 (JSON)"]
     Router -->|"普通会话"| Pool["共享后端池（每类 CLI 一个）"]
     Router -->|"Review 会话"| Isolated["独立后端进程"]
-    Isolated --> Overlay["FUSE Overlay 挂载"]
-    Workspace["真实工作区"] -->|"lowerdir"| Overlay
-    Overlay -->|"回合结束文本 diff"| Router
+    Isolated --> Overlay["内嵌 COW FUSE（go-fuse）"]
+    Workspace["真实工作区"] -->|"零缓存直通读（lower）"| Overlay
+    Overlay -->|"回合结束 upper diff"| Router
     Router -.->|"fs/write_text_file"| Zed
 ```
 

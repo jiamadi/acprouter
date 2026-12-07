@@ -43,16 +43,22 @@ command -v fusermount3
 
 ## 3. 工作原理
 
+`internal/review` 使用基于 `go-fuse/v2` 的进程内写时复制（COW）FUSE 文件系统，替代了原先的外部 `fuse-overlayfs` 进程：
+
+- **未覆盖路径零缓存直通读取**：只要路径尚未被写入 `upper`，`Lookup`、`Getattr`、`Readdir`、`Readlink` 与只读 `Open` 会直接透传读取真实工作区（`source`），同时将 `EntryTimeout`、`AttrTimeout`、`NegativeTimeout` 全部设为 `0` 且不开启 `FOPEN_KEEP_CACHE`。外部编辑器修改、文件增删以及后台 `.git` 操作（如 `git fetch`、`git checkout`、`git add`）**在回合进行中也能实时可见**，且不会把未改动文件复制进 `upper`。
+- **写时复制与写入隔离**：写模式 `Open`、`Create`、`Mkdir`、`Symlink`、`Link`、`Setattr`、`Unlink`、`Rmdir` 及 `Rename` 只在 `upper` 目录执行 copy-up 与落盘，并使用 `.wh.<name>` / `.wh..wh.opq` 标记删除，绝不直接改动真实工作区。
+- **回合清理与回写（`Begin` / `Finish`）**：`Begin` 会清理 `upper` 中已完成回写的 `refresh` 条目及残留 `upper/.git` 覆盖（恢复直通真实仓库）并记录基线；`Finish` 对比 `upper` 与回合基线：
+
 ```text
-真实工作区（lowerdir，对 Agent 只读）
+真实工作区（lower：零缓存实时透传读取，对 Agent 只读）
        │
        ▼
-FUSE Overlay 挂载目录（workspace.Mount，作为后端进程 cwd）
-       │  Agent 文件修改与 shell 写入全部落入 upperdir
+内嵌 COW FUSE 挂载目录（workspace.Mount，作为后端进程 cwd）
+       │  Agent 写入、新建、删除（.wh.*）、重命名全部隔离在 upper
        ▼
-回合结束（对比 upperdir 与回合基线）
-       ├── 已有 UTF-8 文本编辑（<= 8 MiB）──▶ fs/write_text_file ──▶ Zed Review Changes
-       ├── 文本并发冲突 ──▶ 导出 .patch 到临时目录（手动 git apply）
+回合结束（对比 upper 与回合基线）
+       ├── UTF-8 文本编辑（<= 8 MiB）──▶ fs/write_text_file ──▶ Zed Review Changes
+       ├── 重叠文本并发冲突 ──▶ 导出 .patch 到临时目录（手动 git apply）
        └── .git 改动（git add / commit）──▶ 校验基线与符号链接后同步回真实仓库
 ```
 

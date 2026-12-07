@@ -43,16 +43,22 @@ You can also pass `connect --review=false` to disable Review for a specific conn
 
 ## 3. How It Works
 
+`internal/review` embeds an in-process copy-on-write (COW) FUSE filesystem built on `go-fuse/v2` instead of shelling out to `fuse-overlayfs`:
+
+- **Live zero-cache lower reads**: For any path not overridden in `upper`, `Lookup`, `Getattr`, `Readdir`, `Readlink`, and read-only `Open` go directly to the real workspace (`source`) with `EntryTimeout=0`, `AttrTimeout=0`, `NegativeTimeout=0`, and no `FOPEN_KEEP_CACHE`. External workspace edits, new/deleted files, and `.git` updates (`git fetch`, `git checkout`, `git add`) become visible inside the mount immediately—even mid-turn—without copying untouched files into `upper`.
+- **Isolated copy-on-write mutations**: Writable `Open`, `Create`, `Mkdir`, `Symlink`, `Link`, `Setattr`, `Unlink`, `Rmdir`, and `Rename` copy up / write strictly inside `upper` using `.wh.<name>` and `.wh..wh.opq` markers, never mutating the real workspace.
+- **Turn lifecycle (`Begin` / `Finish`)**: `Begin` clears already-synced `refresh` paths and stale `upper/.git` overrides from `upper` (exposing the live real workspace cleanly again) and snapshots baselines; `Finish` diffs `upper` against the turn baseline:
+
 ```text
-Real Workspace (lowerdir, read-only to agent)
+Real Workspace (lower: zero-cache live passthrough reads)
        │
        ▼
-FUSE Overlay Mount (workspace.Mount, process cwd)
-       │  agent edits & shell writes land in upperdir
+In-Process COW FUSE Mount (workspace.Mount, process cwd)
+       │  agent writes, creates, deletes (.wh.*), renames land in upper
        ▼
-Turn Finish (diff upperdir vs baseline)
-       ├── Edits to existing UTF-8 text (<= 8 MiB) ──▶ fs/write_text_file ──▶ Zed Review Changes
-       ├── Concurrent text edits ──▶ unified .patch in temp dir (manual git apply)
+Turn Finish (diff upper vs baseline)
+       ├── UTF-8 text edits (<= 8 MiB) ──▶ fs/write_text_file ──▶ Zed Review Changes
+       ├── Overlapping text conflicts ──▶ unified .patch in temp dir (manual git apply)
        └── .git updates (git add / commit) ──▶ synced back with baseline & symlink guards
 ```
 

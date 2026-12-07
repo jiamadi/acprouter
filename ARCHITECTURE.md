@@ -179,21 +179,23 @@ Zed（ACP 客户端）
 
 | 文件 | 职责 |
 | --- | --- |
-| `workspace.go` | `Check` 校验 Linux、`fuse-overlayfs`、`fusermount3`、`/dev/fuse`；`Open` / `OpenKeyed` 创建 overlay（lowerdir 为真实目录，upper/work 在临时目录）；keyed 模式用 SHA-256 生成确定性目录并加锁，清理残留挂载；`Close` 卸载并删除；`regular` 拒绝符号链接和特殊文件；单文件上限 8 MiB；排除 `.git`、`node_modules`、`.venv` |
+| `fuse.go` | 基于 `go-fuse/v2` 实现内嵌写时复制（COW）FUSE 文件系统：未修改路径零缓存（`EntryTimeout`/`AttrTimeout`/`NegativeTimeout` 均为 `0`，不开 `FOPEN_KEEP_CACHE`）直通真实目录，写入与 `.wh.<name>` / `.wh..wh.opq` 删除标记隔离在 `upper` |
+| `workspace.go` | `Check` 校验 Linux、`fusermount3`、`/dev/fuse`；`Open` / `OpenKeyed` 挂载内嵌 COW FUSE（真实目录作 lower，upper 在临时目录）；keyed 模式用 SHA-256 生成确定性目录并加锁，清理残留挂载；`Close` 卸载并删除；`regular` 拒绝符号链接和特殊文件；单文件上限 8 MiB；排除 `.git`、`node_modules`、`.venv` |
 | `protocol.go` | `ToBackend` / `ToClient` 递归改写所有嵌套字符串中的路径（含 `file://` URI、嵌入路径），避免 Mount/Real 路径泄漏；`RewriteText` 处理流式文本的跨块路径；`FileRequest` 实现后端发起的 `fs/read_text_file` / `fs/write_text_file`，限制在挂载内并校验 UTF-8 |
-| `turn.go` | `Begin` 快照真实目录、upper 目录和 `.git`；`Finish` 对比 upper，区分普通写入与删除/重命名；普通写入通过客户端 `fs/write_text_file` 回写，并检测“回合期间真实文件被改动”的冲突；删除/重命名导出补丁交由人工处理 |
+| `turn.go` | `Begin` 清理已完成回写的 `refresh` 条目并快照真实目录、upper 目录和 `.git`；`Finish` 对比 upper，非重叠文本冲突先通过 `git merge-file` 三方合并，普通写入通过 `fs/write_text_file` 回写，未并发修改的删除直接移除真实文件，重叠冲突导出补丁交由人工处理 |
+| `index.go` | 读取 `.git/index` 与 HEAD 提交、列举脏路径，以及调用 `git merge-file` 进行三方文本自动合并 |
 | `patch.go` | 生成统一 diff 补丁（新增、删除、修改、冲突场景）；补丁写入系统临时目录并保留 |
-| `git.go` | 回合结束后把 overlay 中 `.git` 的变化（新对象、refs、索引等）同步回真实仓库，带基线校验、白化删除处理和符号链接防护 |
+| `git.go` | `Begin` 时清理残留 `upper/.git` 覆盖以直通真实 `.git`；回合结束后仅对 overlay 中 `.git` 实际发生变动的仓库同步回真实仓库，带基线校验、白化/opaque 删除处理和符号链接防护 |
 | `device_unix.go` / `device_other.go` | 平台差异：同设备判断、用户目录权限、`flock`；非 Unix 平台直接返回不支持 |
 
 **回写流程**：
 
 ```
-Agent 在 overlay 中改文件
-  → Finish 对比 upper
-  → 普通文本：fs/write_text_file 发给客户端（Zed 显示 Review Changes）
-  → 删除/重命名：导出 .patch，返回错误提示人工 git apply
-  → 成功回合：syncGit 把 .git 变化同步回真实仓库
+Agent 在内嵌 COW FUSE 中读写（未覆盖读直通真实目录，写入落入 upper）
+  → Finish 对比 upper 与基线
+  → 普通 UTF-8 文本（含非重叠并发三方合并）：fs/write_text_file 发给客户端（Zed 显示 Review Changes）
+  → 已删除路径（未并发修改）：直接从真实工作区删除；存在重叠文本冲突：导出 .patch 提示人工 git apply
+  → .git 发生变更的仓库：syncGit 按基线校验后同步回真实仓库
 ```
 
 ### 3.9 `internal/skill/` — 工作区 Skill
@@ -299,4 +301,4 @@ cmd/acp-router
 4. **`expandSkill` 只处理第一个文本块**：一个 prompt 里如果有多个文本块，只有第一个会被尝试展开。
 5. **共享池与 Review 的取舍**：普通会话共享进程以降低启动成本；Review 必须独立进程，因为工具继承进程 cwd。修改连接装配逻辑时不要破坏这个区分。
 6. **历史依赖标记**：跨后端恢复依赖提示词里的 `[acpcli session … turn …]` 标记。修改提示词构造或历史回放时，需要同步维护 `markPrompt` / `indexReplay`。
-7. **测试约定**：`make test` 会跑竞态检测；真实 FUSE 回写用例需要 Linux、`/dev/fuse`、`fuse-overlayfs` 和 `fusermount3`。
+7. **测试约定**：`make test` 会跑竞态检测；真实 FUSE 回写用例需要 Linux、`/dev/fuse` 和 `fusermount3`。

@@ -17,7 +17,7 @@ Instead of configuring and maintaining separate External Agents for every AI cod
 - **One Agent, Multiple Backends**: Pick the backend per thread before your first prompt, or switch models across backends mid-conversation while keeping a stable unified `sessionId`.
 - **Shared Daemon & Process Pooling**: Long-lived `acp-router daemon` keeps one warm process per backend CLI across workspaces and windows (`internal/pool`), avoiding repeated cold starts.
 - **Persistent Sessions & Cross-Backend Handoff**: Restore chats after restarts via native backend replay (`reference` mode) or local archives (`archive` mode), with automatic quoted context handoff when switching providers.
-- **Linux FUSE Review Mode**: Optionally isolate agent edits inside per-session copy-on-write FUSE mounts (`go-fuse`) and send plain UTF-8 text diffs back to Zed's **Review Changes** panel (`connect --review`).
+- **Linux FUSE Review Mode**: Optionally isolate agent edits inside per-session in-process copy-on-write FUSE mounts (`go-fuse`) with zero-cache live lower reads and send plain UTF-8 text diffs back to Zed's **Review Changes** panel (`connect --review`).
 - **Unified Approvals, Tool Filtering, Images & Skills**: Configure `ask` / `edit` / `full` approvals across backends, hide noisy tool cards (`--hide-tools`), pass image attachments verbatim, and publish `.claude/skills/` as slash commands.
 
 <p align="center">
@@ -112,9 +112,9 @@ flowchart LR
     Router --> Store["Session Registry (JSON)"]
     Router -->|"Standard sessions"| Pool["Shared Backend Pool (1 per CLI)"]
     Router -->|"Review sessions"| Isolated["Dedicated Backend Process"]
-    Isolated --> Overlay["FUSE Overlay Mount"]
-    Workspace["Real Workspace"] -->|"lowerdir"| Overlay
-    Overlay -->|"Turn-end text diff"| Router
+    Isolated --> Overlay["In-Process COW FUSE (go-fuse)"]
+    Workspace["Real Workspace"] -->|"Live zero-cache reads (lower)"| Overlay
+    Overlay -->|"Turn-end upper diff"| Router
     Router -.->|"fs/write_text_file"| Zed
 ```
 
