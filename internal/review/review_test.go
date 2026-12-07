@@ -498,16 +498,34 @@ func TestFinishWritesMoveAsAdditionAndClear(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(writes, "|"); got != "README.md|"+target+"|new empty|daemon.go" {
+	if got := strings.Join(writes, "|"); got != "README.md|"+target+"|new empty" {
 		t.Fatalf("writebacks: %s", got)
 	}
-	for path, want := range map[string]string{target: "package main\n", "README.md": "after", "daemon.go": "", "empty": "", "new empty": ""} {
+	for path, want := range map[string]string{target: "package main\n", "README.md": "after", "new empty": ""} {
 		if data, err := os.ReadFile(filepath.Join(real, path)); err != nil || string(data) != want {
 			t.Fatalf("%s: got %q, %v; want %q", path, data, err, want)
 		}
 	}
+	for _, deleted := range []string{"daemon.go", "empty"} {
+		if _, err := os.Lstat(filepath.Join(real, deleted)); !os.IsNotExist(err) {
+			t.Fatalf("%s: expected real file deleted, got err=%v", deleted, err)
+		}
+	}
 	if info, err := os.Stat(filepath.Join(real, "README.md")); err != nil || info.Mode().Perm() != 0600 {
 		t.Fatalf("expected original README permissions, got %v, %v", info, err)
+	}
+
+	// If the user later restores a deleted file externally, the next Begin syncs it back into the mount.
+	write(real, "daemon.go", "restored\n")
+	turn2, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(overlay, "daemon.go")); err != nil || string(data) != "restored\n" {
+		t.Fatalf("restored daemon.go in mount = %q, %v", data, err)
+	}
+	if err := w.Finish(turn2, true, callback); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -799,10 +817,16 @@ func TestFinishSynchronizesNestedGitBranch(t *testing.T) {
 	if err := os.Chtimes(index, cacheTime, cacheTime); err != nil {
 		t.Fatal(err)
 	}
-	if err := w.Finish(turn, true, func(path, _ string) error {
-		t.Fatalf("checkout was sent to Review: %s", path)
-		return nil
-	}); err != nil {
+	applyWrite := func(path, content string) error {
+		if strings.Contains(path, string(filepath.Separator)+".git") {
+			t.Fatalf("unexpected .git path sent to review writer: %s", path)
+		}
+		if content == "" {
+			return os.Remove(path)
+		}
+		return os.WriteFile(path, []byte(content), 0600)
+	}
+	if err := w.Finish(turn, true, applyWrite); err != nil {
 		t.Fatal(err)
 	}
 	if branch := run(nested, "branch", "--show-current"); branch != "feature" {
@@ -827,11 +851,26 @@ func TestFinishSynchronizesNestedGitBranch(t *testing.T) {
 	}
 	run(nested, "switch", "main")
 	err = w.Finish(turn, true, func(path, _ string) error {
-		t.Fatalf("wrote to %s after the real branch changed", path)
+		t.Fatalf("wrote to %s after conflicting branch switch", path)
 		return nil
 	})
-	if err == nil || !strings.Contains(err.Error(), "real Git HEAD changed") {
-		t.Fatalf("expected external branch conflict, got %v", err)
+	if err == nil || !strings.Contains(err.Error(), "review the conflict patch") {
+		t.Fatalf("expected conflict patch error, got %v", err)
+	}
+
+	// Next Begin syncs the new real HEAD even when an earlier isolated conflict exists,
+	// and protects .git if the agent also modifies .git while real HEAD moves.
+	turn, err = w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if branch := run(mounted, "branch", "--show-current"); branch != "main" {
+		t.Fatalf("mounted branch after Begin = %q, want main", branch)
+	}
+	run(mounted, "add", "version.txt")
+	run(nested, "switch", "feature")
+	if err := w.Finish(turn, true, applyWrite); err == nil || !strings.Contains(err.Error(), "real Git HEAD changed") {
+		t.Fatalf("expected .git HEAD conflict when both sides modified .git, got %v", err)
 	}
 }
 
@@ -852,15 +891,272 @@ func TestFinishExpandsRemovedDirectoryIntoFileChanges(t *testing.T) {
 	if err := os.RemoveAll(filepath.Join(w.Mount, "recommend")); err != nil {
 		t.Fatal(err)
 	}
-	var writes []string
 	err = w.Finish(turn, true, func(got, content string) error {
-		if content != "" {
-			t.Fatalf("expected an empty write for %s", got)
-		}
-		writes = append(writes, got)
+		t.Fatalf("unexpected text writeback for deleted %s", got)
 		return nil
 	})
-	if err != nil || len(writes) != 1 || writes[0] != filepath.Join(real, path) {
-		t.Fatalf("expected one file writeback, got %v, %v", writes, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(real, path)); !os.IsNotExist(err) {
+		t.Fatalf("expected %s removed from real workspace, got err=%v", path, err)
+	}
+}
+
+func TestBeginRefreshesExternalWorkspaceEdits(t *testing.T) {
+	real := t.TempDir()
+	writeFile := func(path, content string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	grpcReal := filepath.Join(real, "pkg", "grpc.go")
+	goneReal := filepath.Join(real, "gone.go")
+	keptReal := filepath.Join(real, "kept.go")
+	writeFile(grpcReal, "old grpc\n")
+	writeFile(goneReal, "will be deleted\n")
+	writeFile(keptReal, "original kept\n")
+
+	w := openWorkspace(t, real)
+
+	// Turn 1: read lower files through the FUSE mount to populate fuse-overlayfs caches,
+	// and produce a conflict on kept.go so its isolated upper copy is preserved (not marked for refresh).
+	turn1, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "pkg", "grpc.go")); err != nil || string(data) != "old grpc\n" {
+		t.Fatalf("turn1 grpc.go = %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "gone.go")); err != nil || string(data) != "will be deleted\n" {
+		t.Fatalf("turn1 gone.go = %q, %v", data, err)
+	}
+	writeFile(filepath.Join(w.Mount, "kept.go"), "isolated upper\n")
+	writeFile(keptReal, "conflict kept\n")
+	if err := w.Finish(turn1, true, func(path, _ string) error {
+		t.Fatalf("unexpected writeback on conflict: %s", path)
+		return nil
+	}); err == nil {
+		t.Fatal("expected conflict error on kept.go")
+	}
+
+	// Simulate external editor/git changes directly in the real workspace between turns.
+	writeFile(grpcReal, "new grpc v1\n")
+	writeFile(filepath.Join(real, "added", "new.go"), "package added\n")
+	if err := os.Remove(goneReal); err != nil {
+		t.Fatal(err)
+	}
+	writeFile(keptReal, "external kept\n")
+
+	turn2, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "pkg", "grpc.go")); err != nil || string(data) != "new grpc v1\n" {
+		t.Fatalf("turn2 grpc.go = %q, %v", data, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "added", "new.go")); err != nil || string(data) != "package added\n" {
+		t.Fatalf("turn2 added/new.go = %q, %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.Mount, "gone.go")); !os.IsNotExist(err) {
+		t.Fatalf("turn2 expected gone.go removed from mount, got err=%v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "kept.go")); err != nil || string(data) != "isolated upper\n" {
+		t.Fatalf("turn2 isolated upper edit overwritten: %q, %v", data, err)
+	}
+	if err := w.Finish(turn2, true, func(path, _ string) error {
+		t.Fatalf("unexpected writeback for externally synced files: %s", path)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Turn 3: subsequent external edits/deletions on already-refreshed files also stay in sync.
+	writeFile(grpcReal, "new grpc v2\n")
+	if err := os.Remove(filepath.Join(real, "added", "new.go")); err != nil {
+		t.Fatal(err)
+	}
+	turn3, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "pkg", "grpc.go")); err != nil || string(data) != "new grpc v2\n" {
+		t.Fatalf("turn3 grpc.go = %q, %v", data, err)
+	}
+	if _, err := os.Lstat(filepath.Join(w.Mount, "added", "new.go")); !os.IsNotExist(err) {
+		t.Fatalf("turn3 expected added/new.go removed from mount, got err=%v", err)
+	}
+	if err := w.Finish(turn3, true, func(path, _ string) error {
+		t.Fatalf("unexpected writeback on turn3: %s", path)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFinishIgnoresUnmodifiedSubrepoHeadChange(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	root := t.TempDir()
+	pkg2 := filepath.Join(root, "pkg2")
+	tv60 := filepath.Join(root, "tv60http")
+	for _, dir := range []string{pkg2, tv60} {
+		if err := os.Mkdir(dir, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	commitFile := func(dir, name, content, msg string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0644); err != nil {
+			t.Fatal(err)
+		}
+		run(dir, "add", name)
+		run(dir, "commit", "-m", msg)
+	}
+
+	run(pkg2, "init", "-b", "main")
+	commitFile(pkg2, "pkg.go", "package pkg2 // main\n", "main")
+	run(pkg2, "switch", "-c", "feature")
+	commitFile(pkg2, "pkg.go", "package pkg2 // feature\n", "feature")
+	run(pkg2, "switch", "main")
+
+	run(tv60, "init", "-b", "main")
+	commitFile(tv60, "app.go", "package main\n", "init")
+
+	w := openWorkspace(t, root)
+	turn1, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Mount, "tv60http", "app.go"), []byte("package main\n// updated\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// External branch switch in unrelated pkg2 must not block tv60http writeback.
+	run(pkg2, "switch", "feature")
+
+	var written []string
+	if err := w.Finish(turn1, true, func(path, content string) error {
+		written = append(written, path)
+		return os.WriteFile(path, []byte(content), 0644)
+	}); err != nil {
+		t.Fatalf("Finish failed due to unrelated subrepo switch: %v", err)
+	}
+	wantPath := filepath.Join(tv60, "app.go")
+	if len(written) != 1 || written[0] != wantPath {
+		t.Fatalf("written = %v, want [%s]", written, wantPath)
+	}
+
+	// Next Begin brings pkg2's new branch and files into the FUSE mount.
+	turn2, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(w.Mount, "pkg2", "pkg.go")); err != nil || string(data) != "package pkg2 // feature\n" {
+		t.Fatalf("mounted pkg2/pkg.go = %q, %v", data, err)
+	}
+	if err := w.Finish(turn2, true, func(path, _ string) error {
+		t.Fatalf("unexpected writeback: %s", path)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFinishMergesConcurrentNonOverlappingEdits(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	repo := t.TempDir()
+	patches := t.TempDir()
+	t.Setenv("TMPDIR", patches)
+
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	write := func(path, text string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(text), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	baseLines := "line1\nline2\nline3\nline4\nline5\nline6\nline7\n"
+	run("init", "-b", "main")
+	write(filepath.Join(repo, "clean.txt"), baseLines)
+	write(filepath.Join(repo, "dirty.txt"), baseLines)
+	run("add", "clean.txt", "dirty.txt")
+	run("commit", "-m", "initial")
+
+	// Make dirty.txt already modified before Begin so base comes from dirty snapshot rather than HEAD.
+	dirtyBase := "line1\nline2_pre\nline3\nline4\nline5\nline6\nline7\n"
+	write(filepath.Join(repo, "dirty.txt"), dirtyBase)
+
+	w := openWorkspace(t, repo)
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Non-overlapping edits on both clean.txt and dirty.txt.
+	write(filepath.Join(repo, "clean.txt"), "line1_user\nline2\nline3\nline4\nline5\nline6\nline7\n")
+	write(filepath.Join(w.Mount, "clean.txt"), "line1\nline2\nline3\nline4\nline5\nline6\nline7_agent\n")
+
+	write(filepath.Join(repo, "dirty.txt"), "line1_user\nline2_pre\nline3\nline4\nline5\nline6\nline7\n")
+	write(filepath.Join(w.Mount, "dirty.txt"), "line1\nline2_pre\nline3\nline4\nline5\nline6\nline7_agent\n")
+
+	// Overlapping edit on conflict.txt must still export a conflict patch and leave real untouched.
+	write(filepath.Join(repo, "conflict.txt"), "base\n")
+	run("add", "conflict.txt")
+	run("commit", "-m", "add conflict")
+
+	// Re-run cleanly for clean+dirty merge first.
+	written := make(map[string]string)
+	if err := w.Finish(turn, true, func(path, content string) error {
+		written[filepath.Base(path)] = content
+		return os.WriteFile(path, []byte(content), 0644)
+	}); err != nil {
+		t.Fatalf("non-overlapping merge Finish failed: %v", err)
+	}
+	if want := "line1_user\nline2\nline3\nline4\nline5\nline6\nline7_agent\n"; written["clean.txt"] != want {
+		t.Fatalf("merged clean.txt = %q, want %q", written["clean.txt"], want)
+	}
+	if want := "line1_user\nline2_pre\nline3\nline4\nline5\nline6\nline7_agent\n"; written["dirty.txt"] != want {
+		t.Fatalf("merged dirty.txt = %q, want %q", written["dirty.txt"], want)
+	}
+
+	// Now verify overlapping same-line conflict falls back to conflict patch without overwriting real.
+	turn2, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(repo, "conflict.txt"), "user line\n")
+	write(filepath.Join(w.Mount, "conflict.txt"), "agent line\n")
+	err = w.Finish(turn2, true, func(path, _ string) error {
+		t.Fatalf("unexpected writeback on overlapping conflict: %s", path)
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "review the conflict patch") {
+		t.Fatalf("expected conflict patch error, got %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(repo, "conflict.txt")); err != nil || string(data) != "user line\n" {
+		t.Fatalf("real conflict.txt modified: %q, %v", data, err)
 	}
 }

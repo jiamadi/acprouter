@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -59,13 +60,85 @@ func readGit(dir string, args ...string) ([]byte, error) {
 	return cmd.Output()
 }
 
-func stagedPaths(index []byte) map[string][]byte {
-	paths := make(map[string][]byte)
-	for len(index) != 0 {
-		entry, rest, _ := bytes.Cut(index, []byte{0})
-		_, index, _ = bytes.Cut(rest, []byte{0})
-		header, path, _ := bytes.Cut(entry, []byte{'\t'})
-		paths[string(path)] = append(paths[string(path)], header...)
+func gitHeadCommit(dir string) string {
+	out, err := readGit(dir, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return ""
 	}
-	return paths
+	return strings.TrimSpace(string(out))
+}
+
+func gitDirtyPaths(dir string) ([]string, error) {
+	out, err := readGit(dir, "status", "--porcelain=v1", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for len(out) != 0 {
+		entry, rest, ok := bytes.Cut(out, []byte{0})
+		if !ok {
+			break
+		}
+		out = rest
+		if len(entry) < 4 {
+			continue
+		}
+		x, y := entry[0], entry[1]
+		path := filepath.FromSlash(string(entry[3:]))
+		paths = append(paths, path)
+		// Renames and copies in -z format are followed by a second NUL-terminated original path.
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			_, rest, ok = bytes.Cut(out, []byte{0})
+			if !ok {
+				break
+			}
+			out = rest
+		}
+	}
+	return paths, nil
+}
+
+// mergeFile performs a standalone 3-way text merge via git merge-file without touching .git.
+// It returns (mergedBytes, true, nil) on clean merge, (nil, false, nil) on overlapping conflicts.
+func mergeFile(ours, base, theirs []byte) ([]byte, bool, error) {
+	if bytes.Equal(ours, base) {
+		return theirs, true, nil
+	}
+	if bytes.Equal(theirs, base) || bytes.Equal(ours, theirs) {
+		return ours, true, nil
+	}
+	dir, err := os.MkdirTemp("", "acprouter-merge-*")
+	if err != nil {
+		return nil, false, err
+	}
+	defer os.RemoveAll(dir)
+
+	oursPath := filepath.Join(dir, "ours")
+	basePath := filepath.Join(dir, "base")
+	theirsPath := filepath.Join(dir, "theirs")
+	for _, item := range []struct {
+		path string
+		data []byte
+	}{
+		{oursPath, ours},
+		{basePath, base},
+		{theirsPath, theirs},
+	} {
+		if err := os.WriteFile(item.path, item.data, 0600); err != nil {
+			return nil, false, err
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "merge-file", "-p", "-q", "-L", "workspace", "-L", "base", "-L", "agent", oursPath, basePath, theirsPath)
+	out, err := cmd.Output()
+	if err == nil {
+		return out, true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+		return nil, false, nil
+	}
+	return nil, false, err
 }

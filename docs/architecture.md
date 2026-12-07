@@ -126,9 +126,9 @@ See [FUSE Review Guide](fuse-review.md) for user-facing details.
 | --- | --- |
 | `workspace.go` | Checks Linux/`fuse-overlayfs`/`fusermount3`/`/dev/fuse`; manages `Open` / `OpenKeyed` mounts and cleanup; rejects symlinks/special files; enforces 8 MiB text limit; excludes `.git`, `node_modules`, `.venv`. |
 | `protocol.go` | Recursively rewrites paths (including `file://` URIs and embedded paths) via `ToBackend` / `ToClient`; handles `RewriteText` across streaming chunks and `FileRequest` (`fs/read_text_file` / `fs/write_text_file`). |
-| `turn.go` | `Begin` snapshots real workspace, upper dir, and `.git`; `Finish` diffs upper, writes plain UTF-8 edits back via `fs/write_text_file`, detects concurrent conflicts, and exports additions + deletions together as a patch when deletions/renames occur. |
+| `turn.go` | `Begin` refreshes external workspace changes into the mount and captures `real`/`upper`/dirty baselines; `Finish` diffs `upper`, auto-merges non-overlapping text conflicts, sends UTF-8 edits via `fs/write_text_file`, removes deleted files directly, and exports patches on overlapping conflicts. |
 | `patch.go` | Generates unified diff patches in the system temp dir for manual `git apply`. |
-| `git.go` | Syncs overlay `.git` updates (objects, refs, index) back to the real repo with baseline verification, whiteout deletions, and symlink guards. |
+| `git.go` | Refreshes `.git` into the mount on `Begin`, and syncs `.git` updates back on `Finish` only for repositories whose `.git` actually changed in the overlay. |
 | `device_unix.go` / `device_other.go` | Platform helpers for device comparison, directory permissions, and `flock`. |
 
 ### 3.9 `internal/skill/` — Workspace Skills

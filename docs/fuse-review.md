@@ -65,8 +65,8 @@ Standard sessions share one backend process per provider via `internal/pool`. Re
 
 ## 4. Writeback Rules & Patch Fallback
 
-- **Supported writebacks**: Regular UTF-8 text files up to **8 MiB** (`review.MaxTextSize`). Binary file changes and files attributable to a Git checkout sync directly. Existing file permissions are preserved except for Git checkout executable-bit changes. Symlinks and checkout files changed by filters or additional edits require manual handling.
-- **Deletions and renames**: Deleting a nonempty text file is shown as clearing its contents. A rename is shown as a new file and an edit that clears the old file. Keeping the clear leaves an empty file at the old path. An already-empty file has no deletion diff. Concurrent text edits can still produce a patch for manual review:
+- **Supported writebacks**: Regular UTF-8 text files up to **8 MiB** (`review.MaxTextSize`) go through `fs/write_text_file`, with non-overlapping concurrent edits auto-merged via `git merge-file`. Binary file updates and `.git` changes sync directly when modified without blocking unrelated repositories. Existing file permissions are preserved, and symlinks require manual handling.
+- **Deletions and renames**: Deleted files (including the old path of a rename) are removed directly from the workspace when unchanged externally, leaving no 0-byte placeholder files. Overlapping concurrent text edits produce a patch for manual review:
 
 ```sh
 git apply --stat <patch-path>

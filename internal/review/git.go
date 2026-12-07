@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 )
 
 func isGitPath(rel string) bool {
@@ -128,6 +129,7 @@ func isGitObjectPath(rel string) bool {
 type gitTurn struct {
 	upperGit, realGit map[string]fs.FileInfo
 	head              []byte
+	headCommit        string
 	index             []byte
 }
 
@@ -139,7 +141,7 @@ func (w *Workspace) gitWorkspace(rel string) *Workspace {
 	}
 }
 
-func (w *Workspace) beginGit(real, upper map[string]fs.FileInfo) (map[string]gitTurn, error) {
+func (w *Workspace) beginGit(real map[string]fs.FileInfo) (map[string]gitTurn, map[string][]byte, map[string]bool, error) {
 	var roots []string
 	for rel, info := range real {
 		if info.IsDir() {
@@ -148,11 +150,13 @@ func (w *Workspace) beginGit(real, upper map[string]fs.FileInfo) (map[string]git
 	}
 	slices.Sort(roots)
 	git := make(map[string]gitTurn)
+	baseText := make(map[string][]byte)
+	baseDirty := make(map[string]bool)
 	for _, rel := range roots {
 		repo := w.gitWorkspace(rel)
 		hasGit, err := hasGitDir(repo.source)
 		if err != nil {
-			return nil, fmt.Errorf("%s: %w", rel, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", rel, err)
 		}
 		// Keep root-level git init working even when .git does not exist yet.
 		if !hasGit && rel != "." {
@@ -160,45 +164,50 @@ func (w *Workspace) beginGit(real, upper map[string]fs.FileInfo) (map[string]git
 		}
 		realGit, err := snapshotGit(filepath.Join(repo.source, ".git"))
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		if realGit == nil {
 			continue
 		}
 		head, err := gitHead(repo.source)
 		if err != nil {
-			return nil, err
-		}
-		if hasGit {
-			mountedHead, err := gitHead(repo.Mount)
-			if err != nil {
-				return nil, err
-			}
-			if !bytes.Equal(head, mountedHead) {
-				for path := range upper {
-					if rel == "." || strings.HasPrefix(path, rel+string(filepath.Separator)) {
-						return nil, fmt.Errorf("%s: Review and real workspaces are on different Git HEADs with isolated file changes; reopen Review on the real branch", rel)
-					}
-				}
-			}
+			return nil, nil, nil, err
 		}
 		if err := repo.refreshGit(realGit); err != nil {
-			return nil, fmt.Errorf("refresh %s: %w", filepath.Join(rel, ".git"), err)
+			return nil, nil, nil, fmt.Errorf("refresh %s: %w", filepath.Join(rel, ".git"), err)
 		}
 		upperGit, err := snapshotGit(filepath.Join(repo.upper, ".git"))
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
 		var index []byte
 		if realGit[filepath.Join(".git", "index")] != nil {
 			index, err = gitIndex(repo.source)
 			if err != nil {
-				return nil, err
+				return nil, nil, nil, err
 			}
 		}
-		git[rel] = gitTurn{upperGit: upperGit, realGit: realGit, head: head, index: index}
+		var headCommit string
+		if hasGit {
+			headCommit = gitHeadCommit(repo.source)
+			if dirtyPaths, err := gitDirtyPaths(repo.source); err == nil {
+				for _, localRel := range dirtyPaths {
+					wsRel := localRel
+					if rel != "." {
+						wsRel = filepath.Join(rel, localRel)
+					}
+					baseDirty[wsRel] = true
+					if info := real[wsRel]; info != nil && info.Mode().IsRegular() && info.Size() <= MaxTextSize {
+						if data, err := readFile(filepath.Join(w.source, wsRel)); err == nil && utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
+							baseText[wsRel] = data
+						}
+					}
+				}
+			}
+		}
+		git[rel] = gitTurn{upperGit: upperGit, realGit: realGit, head: head, headCommit: headCommit, index: index}
 	}
-	return git, nil
+	return git, baseText, baseDirty, nil
 }
 
 func gitHead(dir string) ([]byte, error) {
@@ -225,13 +234,6 @@ func (w *Workspace) finishGit(t *Turn, apply bool) error {
 		// Linked worktrees use a .git file, which points outside the overlay.
 		if baseline.realGit == nil {
 			continue
-		}
-		head, err := gitHead(repo.source)
-		if err != nil {
-			return err
-		}
-		if !bytes.Equal(head, baseline.head) {
-			return fmt.Errorf("%s: real Git HEAD changed during the prompt", rel)
 		}
 		if err := repo.syncGit(baseline, apply); err != nil {
 			return fmt.Errorf("%s: %w", rel, err)
@@ -287,7 +289,7 @@ func (w *Workspace) refreshGit(realGit map[string]fs.FileInfo) error {
 			if err != nil {
 				return err
 			}
-			if err := syncEntryIfDifferent(w.source, w.Mount, rel, realInfo); err != nil {
+			if err := syncEntryIfDifferent(w.source, w.Mount, rel, realInfo, false); err != nil {
 				return err
 			}
 		}
@@ -311,7 +313,7 @@ func (w *Workspace) refreshGit(realGit map[string]fs.FileInfo) error {
 			realInfo.Size() == mountInfo.Size() {
 			continue
 		}
-		if err := syncEntryIfDifferent(w.source, w.Mount, rel, realInfo); err != nil {
+		if err := syncEntryIfDifferent(w.source, w.Mount, rel, realInfo, false); err != nil {
 			return err
 		}
 	}
@@ -343,7 +345,7 @@ func (w *Workspace) restoreMissingFromSource(dirRel string) error {
 			if err != nil {
 				return err
 			}
-			return syncEntryIfDifferent(w.source, w.Mount, sub, info)
+			return syncEntryIfDifferent(w.source, w.Mount, sub, info, false)
 		}
 		return nil
 	})
@@ -358,7 +360,7 @@ func (w *Workspace) restoreEntryToMount(target string) error {
 	if err != nil {
 		return err
 	}
-	if err := syncEntryIfDifferent(w.source, w.Mount, target, info); err != nil {
+	if err := syncEntryIfDifferent(w.source, w.Mount, target, info, false); err != nil {
 		return err
 	}
 	if !info.IsDir() {
@@ -406,6 +408,13 @@ func (w *Workspace) syncGit(t gitTurn, apply bool) error {
 
 	if len(changed) == 0 && len(deletedTargets) == 0 {
 		return nil
+	}
+	head, err := gitHead(w.source)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(head, t.head) {
+		return errors.New("real Git HEAD changed during the prompt")
 	}
 	slices.Sort(changed)
 	slices.Sort(deletedTargets)
@@ -543,7 +552,7 @@ func (w *Workspace) syncGit(t gitTurn, apply bool) error {
 		if info.IsDir() {
 			continue
 		}
-		if err := syncEntryIfDifferent(w.upper, w.source, rel, info); err != nil {
+		if err := syncEntryIfDifferent(w.upper, w.source, rel, info, true); err != nil {
 			return err
 		}
 	}
@@ -620,7 +629,7 @@ func validateGitSubtreeBaseline(sourceRoot, target string, realGit map[string]fs
 	return nil
 }
 
-func syncEntryIfDifferent(srcRoot, dstRoot, rel string, srcInfo fs.FileInfo) error {
+func syncEntryIfDifferent(srcRoot, dstRoot, rel string, srcInfo fs.FileInfo, atomic bool) error {
 	srcPath := filepath.Join(srcRoot, rel)
 	dstPath := filepath.Join(dstRoot, rel)
 
@@ -686,7 +695,10 @@ func syncEntryIfDifferent(srcRoot, dstRoot, rel string, srcInfo fs.FileInfo) err
 			return nil
 		}
 	}
-	return copyFileAtomic(srcPath, dstPath, srcInfo.Mode().Perm())
+	if atomic {
+		return copyFileAtomic(srcPath, dstPath, srcInfo.Mode().Perm())
+	}
+	return copyFileTruncate(srcPath, dstPath, srcInfo.Mode().Perm())
 }
 
 func filesEqual(a, b string) (bool, error) {
@@ -723,6 +735,23 @@ func filesEqual(a, b string) (bool, error) {
 	}
 }
 
+func copyFileTruncate(srcPath, dstPath string, perm fs.FileMode) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+
+	dst, err := os.OpenFile(dstPath, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dst, src)
+	chmodErr := dst.Chmod(perm)
+	closeErr := dst.Close()
+	return errors.Join(copyErr, chmodErr, closeErr)
+}
+
 func copyFileAtomic(srcPath, dstPath string, perm fs.FileMode) error {
 	src, err := os.Open(srcPath)
 	if err != nil {
@@ -730,7 +759,7 @@ func copyFileAtomic(srcPath, dstPath string, perm fs.FileMode) error {
 	}
 	defer src.Close()
 
-	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".acprouter-git-*")
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), ".acprouter-sync-*")
 	if err != nil {
 		return err
 	}

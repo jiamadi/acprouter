@@ -126,9 +126,9 @@ Zed（ACP 客户端）
 | --- | --- |
 | `workspace.go` | 校验 Linux / `fuse-overlayfs` / `fusermount3` / `/dev/fuse`；`Open` / `OpenKeyed` 管理挂载与清理；拒绝符号链接和特殊文件；限制单文件 8 MiB；排除 `.git`、`node_modules`、`.venv`。 |
 | `protocol.go` | `ToBackend` / `ToClient` 递归改写任意嵌套 JSON 中的路径（含 `file://` URI 和嵌入路径）；`RewriteText` 处理跨 chunk 流式路径；`FileRequest` 处理 `fs/read_text_file` / `fs/write_text_file`。 |
-| `turn.go` | `Begin` 快照真实目录、`upper` 与 `.git`；`Finish` 对比 `upper`，普通 UTF-8 文本编辑通过 `fs/write_text_file` 回写客户端，检测并发冲突，存在删除/重命名时将新增与删除一起导出补丁。 |
+| `turn.go` | `Begin` 将真实目录的外部变更刷新进挂载并记录 `real`/`upper`/脏文件基线；`Finish` 对比 `upper`，非重叠文本冲突先三方合并，普通 UTF-8 文本编辑通过 `fs/write_text_file` 回写客户端，删除直接移除真实文件，重叠冲突时导出补丁。 |
 | `patch.go` | 在系统临时目录生成统一 diff 补丁供人工 `git apply`。 |
-| `git.go` | 回合结束后把 overlay 中 `.git` 的改动（对象、refs、索引等）同步回真实仓库，带基线校验、白化删除与符号链接防护。 |
+| `git.go` | `Begin` 时将真实 `.git` 刷新进挂载；`Finish` 时仅对 overlay 中 `.git` 实际发生变动的仓库同步回写。 |
 | `device_unix.go` / `device_other.go` | 平台相关的设备判断、目录权限与 `flock` 封装。 |
 
 ### 3.9 `internal/skill/` — 工作区 Skill

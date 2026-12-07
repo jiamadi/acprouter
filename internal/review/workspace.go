@@ -27,8 +27,10 @@ type Workspace struct {
 	reapErr     error
 
 	// refresh tracks files that must be synced back into the mount from a previous turn.
+	// lastReal records the previous turn's real-workspace snapshot to detect external edits.
 	// Accessed only on the turn-handling path, so no lock is needed.
-	refresh map[string]bool
+	refresh  map[string]bool
+	lastReal map[string]fs.FileInfo
 }
 
 // Check verifies the environment prerequisites before enabling Review mode:
@@ -134,6 +136,11 @@ func openWorkspace(ctx context.Context, cwd, key string) (*Workspace, error) {
 			return nil, fmt.Errorf("waiting for fuse-overlayfs mount: %w", ctx.Err())
 		case <-ticker.C:
 			if now, err := os.Stat(w.Mount); err == nil && !os.SameFile(before, now) {
+				lastReal, err := snapshot(w.source, false)
+				if err != nil {
+					return nil, err
+				}
+				w.lastReal = lastReal
 				ready = true
 				return w, nil
 			}
