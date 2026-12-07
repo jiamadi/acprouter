@@ -42,7 +42,7 @@ func newCommand() *cli.Command {
 					&cli.StringFlag{Name: "approval", Value: "full", Sources: cli.EnvVars("ACPCLI_APPROVAL"), Usage: "Approval level: ask, edit, or full (全部授权). One level for every backend, or per backend as antigravity=full,cursor=ask"},
 					&cli.StringFlag{Name: "history", Value: "reference", Sources: cli.EnvVars("ACPCLI_HISTORY"), Usage: "Session history storage: reference or archive"},
 					&cli.StringFlag{Name: "prewarm", Value: "codex,cursor,antigravity,workbuddy", Usage: "Comma-separated backends to initialize and open an empty session on"},
-					&cli.BoolFlag{Name: "review", Usage: "Use Linux FUSE workspaces and send text changes back to the ACP client"},
+					&cli.BoolFlag{Name: "review", Usage: "Use isolated Review workspaces and send text changes back to the ACP client"},
 				},
 			},
 			{
@@ -52,7 +52,7 @@ func newCommand() *cli.Command {
 				Flags: []cli.Flag{
 					&cli.StringFlag{Name: "backend", Value: defaultBackend, Usage: "Default backend for new sessions"},
 					&cli.StringFlag{Name: "hide-tools", Sources: cli.EnvVars("ACPCLI_HIDE_TOOLS"), Usage: "Comma-separated ACP tool kinds to hide from the client (empty shows all): " + strings.Join(session.ToolKinds, ", ")},
-					&cli.BoolFlag{Name: "review", Usage: "Override FUSE Review for this connection"},
+					&cli.BoolFlag{Name: "review", Usage: "Override Review mode for this connection"},
 				},
 			},
 			{

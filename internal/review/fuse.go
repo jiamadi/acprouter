@@ -1,3 +1,5 @@
+//go:build linux
+
 package review
 
 import (
@@ -17,8 +19,6 @@ import (
 	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 )
-
-const opaqueMarker = ".wh..wh.opq"
 
 // cowFS serves an in-process copy-on-write overlay filesystem.
 // Unmodified lower reads go directly to lower with zero entry/attr/page caching

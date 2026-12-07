@@ -110,7 +110,7 @@ func (w *Workspace) exportPatch(t *Turn, deletions, writes []string) (string, er
 		if err != nil {
 			return "", fmt.Errorf("%s: %w", rel, err)
 		}
-		if !same(t.real[rel], current) {
+		if !w.sameEntry(t.real[rel], current) {
 			return "", fmt.Errorf("%s: workspace file changed during the prompt; overlay copy kept", rel)
 		}
 		var next []byte

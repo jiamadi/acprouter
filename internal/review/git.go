@@ -162,29 +162,32 @@ func (w *Workspace) beginGit(real map[string]fs.FileInfo) (map[string]gitTurn, m
 		if !hasGit && rel != "." {
 			continue
 		}
-		realGit, err := snapshotGit(filepath.Join(repo.source, ".git"))
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if realGit == nil {
-			continue
-		}
-		head, err := gitHead(repo.source)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		if err := repo.refreshGit(); err != nil {
-			return nil, nil, nil, fmt.Errorf("refresh %s: %w", filepath.Join(rel, ".git"), err)
-		}
-		upperGit, err := snapshotGit(filepath.Join(repo.upper, ".git"))
-		if err != nil {
-			return nil, nil, nil, err
-		}
-		var index []byte
-		if realGit[filepath.Join(".git", "index")] != nil {
-			index, err = gitIndex(repo.source)
+		var realGit, upperGit map[string]fs.FileInfo
+		var head, index []byte
+		if w.clone == nil {
+			realGit, err = snapshotGit(filepath.Join(repo.source, ".git"))
 			if err != nil {
 				return nil, nil, nil, err
+			}
+			if realGit == nil {
+				continue
+			}
+			head, err = gitHead(repo.source)
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if err := repo.refreshGit(); err != nil {
+				return nil, nil, nil, fmt.Errorf("refresh %s: %w", filepath.Join(rel, ".git"), err)
+			}
+			upperGit, err = snapshotGit(filepath.Join(repo.upper, ".git"))
+			if err != nil {
+				return nil, nil, nil, err
+			}
+			if realGit[filepath.Join(".git", "index")] != nil {
+				index, err = gitIndex(repo.source)
+				if err != nil {
+					return nil, nil, nil, err
+				}
 			}
 		}
 		var headCommit string

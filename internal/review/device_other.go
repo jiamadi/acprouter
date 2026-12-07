@@ -1,14 +1,16 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package review
 
 import (
+	"context"
 	"errors"
-	"os"
 )
 
-func sameDevice(_, _ os.FileInfo) bool { return false }
+func Check() error {
+	return errors.New("acprouter Review workspaces require Linux or macOS")
+}
 
-func ensureUserDir(string) error { return errors.New("unsupported platform") }
-
-func tryFlock(string) (*os.File, bool, error) { return nil, false, nil }
+func openPlatformWorkspace(context.Context, string, string, string) (*Workspace, error) {
+	return nil, Check()
+}

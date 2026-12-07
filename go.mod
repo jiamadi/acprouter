@@ -14,4 +14,5 @@ require github.com/hanwen/go-fuse/v2 v2.12.1
 require (
 	github.com/afrase/acp-go v0.5.0 // indirect
 	github.com/afrase/codex-acp-go v0.3.4
+	github.com/fsnotify/fsevents v0.2.0
 )

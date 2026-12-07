@@ -15,6 +15,8 @@ import (
 	"unicode/utf8"
 )
 
+const opaqueMarker = ".wh..wh.opq"
+
 type Turn struct {
 	upper, real map[string]fs.FileInfo
 	git         map[string]gitTurn
@@ -54,12 +56,21 @@ func same(a, b fs.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime())
 }
 
+func (w *Workspace) sameEntry(a, b fs.FileInfo) bool {
+	if w.clone != nil {
+		return w.clone.same(a, b)
+	}
+	return same(a, b)
+}
+
 // Begin captures baseline snapshots of the real workspace, upper dir, and both .git trees before a turn starts.
 // At turn end these snapshots determine which files the agent changed and whether the real workspace changed concurrently.
 func (w *Workspace) Begin() (*Turn, error) {
-	for rel := range w.refresh {
-		if err := w.refreshFile(rel); err != nil {
-			return nil, fmt.Errorf("refresh %s: %w", rel, err)
+	if w.clone == nil {
+		for rel := range w.refresh {
+			if err := w.refreshFile(rel); err != nil {
+				return nil, fmt.Errorf("refresh %s: %w", rel, err)
+			}
 		}
 	}
 	// Pass w.source (the symlink-resolved real path) explicitly:
@@ -68,13 +79,24 @@ func (w *Workspace) Begin() (*Turn, error) {
 	if err != nil {
 		return nil, err
 	}
-	upper, err := snapshot(w.upper, true)
+	var draftConflicts []string
+	upper, err := snapshot(w.upper, w.clone == nil)
 	if err != nil {
 		return nil, err
+	}
+	if w.clone != nil {
+		draftConflicts, err = w.clone.reconcile(w, real, upper)
+		if err != nil {
+			return nil, err
+		}
 	}
 	git, baseText, baseDirty, err := w.beginGit(real)
 	if err != nil {
 		return nil, err
+	}
+	for _, rel := range draftConflicts {
+		delete(baseText, rel)
+		baseDirty[rel] = true
 	}
 	return &Turn{real: real, upper: upper, git: git, baseText: baseText, baseDirty: baseDirty}, nil
 }
@@ -132,18 +154,38 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 	}
 	var changes []string
 	for rel, info := range upper {
-		if !same(t.upper[rel], info) {
+		if (w.clone == nil || info.Mode().IsRegular()) && !w.sameEntry(t.upper[rel], info) {
 			changes = append(changes, rel)
 		}
 	}
 	slices.Sort(changes)
 	replayMu.Lock()
 	defer replayMu.Unlock()
-	deletions, writes, err := w.splitChanges(t, upper, changes)
-	if err != nil {
-		return err
+	var deletions, writes []string
+	if w.clone != nil {
+		if apply {
+			defer func() {
+				for rel := range w.refresh {
+					entry := w.clone.entries[rel]
+					entry.view = upper[rel]
+					w.clone.entries[rel] = entry
+				}
+			}()
+		}
+		writes = changes
+		for rel, old := range t.upper {
+			if upper[rel] == nil && old.Mode().IsRegular() && t.real[rel] != nil {
+				deletions = append(deletions, rel)
+			}
+		}
+		slices.Sort(deletions)
+	} else {
+		deletions, writes, err = w.splitChanges(t, upper, changes)
+		if err != nil {
+			return err
+		}
 	}
-	if apply {
+	if apply && w.clone == nil {
 		if err := w.finishGit(t, false); err != nil {
 			return err
 		}
@@ -169,13 +211,15 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 				return errors.Join(failures...)
 			}
 		}
-		return w.finishGit(t, true)
+		if w.clone == nil {
+			return w.finishGit(t, true)
+		}
 	}
 	return nil
 }
 
 func (w *Workspace) deleteFile(t *Turn, rel string) error {
-	if _, err := os.Lstat(filepath.Join(w.Mount, rel)); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Lstat(filepath.Join(w.Mount, rel)); !isMissingPathErr(err) {
 		return errors.New("overlay deletion is inconsistent with the mounted workspace")
 	}
 	if err := w.writeUnreviewed(t, rel, nil, 0); err != nil {
@@ -227,7 +271,13 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
 			return err
 		}
-		return w.writeUnreviewed(t, rel, file, info.Mode())
+		if err := w.writeUnreviewed(t, rel, file, info.Mode()); err != nil {
+			return err
+		}
+		if w.clone != nil {
+			w.refresh[rel] = true
+		}
+		return nil
 	}
 	if len(data) > MaxTextSize {
 		return fmt.Errorf("file exceeds %d bytes", MaxTextSize)
@@ -248,14 +298,18 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 			return err
 		}
 		if bytes.Equal(original, data) {
-			w.refresh[rel] = true
+			if apply || w.clone == nil {
+				w.refresh[rel] = true
+			}
 			return nil
 		}
 	}
 	out := data
-	if !same(t.real[rel], current) {
+	if !w.sameEntry(t.real[rel], current) {
 		if !apply {
-			w.refresh[rel] = true
+			if w.clone == nil {
+				w.refresh[rel] = true
+			}
 			return nil
 		}
 		merged := false
@@ -287,7 +341,9 @@ func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, s
 			return err
 		}
 	}
-	w.refresh[rel] = true
+	if apply || w.clone == nil {
+		w.refresh[rel] = true
+	}
 	return nil
 }
 
@@ -373,7 +429,7 @@ func (w *Workspace) writeUnreviewed(t *Turn, rel string, source io.Reader, mode 
 		if err != nil {
 			return err
 		}
-		if !same(t.real[rel], current) || (current != nil && !current.Mode().IsRegular()) {
+		if !w.sameEntry(t.real[rel], current) || (current != nil && !current.Mode().IsRegular()) {
 			return fmt.Errorf("%s: workspace changed during the prompt; overlay copy kept", rel)
 		}
 		return nil

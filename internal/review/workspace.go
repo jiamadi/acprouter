@@ -2,54 +2,26 @@ package review
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
-	"time"
-
-	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
 type Workspace struct {
-	Real, Mount string
-	dir, upper  string
-	source      string
-	unmount     string
-	lock        *os.File
-	server      *fuse.Server
+	Real, Mount   string
+	upper, source string
+	close         func() error
+	clone         *clonedWorkspace
 
 	// refresh tracks files that must be reconciled in upper on the next turn after Finish.
 	// Accessed only on the turn-handling path, so no lock is needed.
 	refresh map[string]bool
 }
 
-// Check verifies the environment prerequisites before enabling Review mode:
-// Linux is required, fusermount3 must be in PATH, and /dev/fuse must be accessible.
-// Checked at daemon startup and again on every connection that enables Review.
-func Check() error {
-	if runtime.GOOS != "linux" {
-		return errors.New("acprouter review workspaces require Linux")
-	}
-	if _, err := exec.LookPath("fusermount3"); err != nil {
-		return fmt.Errorf("acprouter requires fusermount3 in PATH: %w", err)
-	}
-	device, err := os.OpenFile("/dev/fuse", os.O_RDWR, 0)
-	if err != nil {
-		return fmt.Errorf("open /dev/fuse: %w", err)
-	}
-	return device.Close()
-}
-
-// Open creates a one-off copy-on-write overlay mount for the given workspace.
-// The real directory acts as the lower layer, while upper lives in a temporary directory so agent writes stay isolated.
+// Open creates a one-off copy-on-write Review workspace.
 func Open(ctx context.Context, cwd string) (*Workspace, error) {
 	return openWorkspace(ctx, cwd, "")
 }
@@ -62,7 +34,11 @@ func OpenKeyed(ctx context.Context, cwd, key string) (*Workspace, error) {
 }
 
 func openWorkspace(ctx context.Context, cwd, key string) (*Workspace, error) {
-	real, err := filepath.EvalSymlinks(filepath.Clean(cwd))
+	absolute, err := filepath.Abs(cwd)
+	if err != nil {
+		return nil, err
+	}
+	real, err := filepath.EvalSymlinks(absolute)
 	if err != nil {
 		return nil, err
 	}
@@ -73,100 +49,16 @@ func openWorkspace(ctx context.Context, cwd, key string) (*Workspace, error) {
 	if !info.IsDir() {
 		return nil, fmt.Errorf("workspace is not a directory: %s", cwd)
 	}
-	unmount, err := exec.LookPath("fusermount3")
-	if err != nil {
-		return nil, err
-	}
-	dir, lockFile, err := prepareMountDir(key, unmount)
-	if err != nil {
-		return nil, err
-	}
-	w := &Workspace{
-		Real: filepath.Clean(cwd), source: real, dir: dir, upper: filepath.Join(dir, "upper"),
-		Mount: filepath.Join(dir, "view", filepath.Base(real)), unmount: unmount, lock: lockFile, refresh: make(map[string]bool),
-	}
-	ready := false
-	defer func() {
-		if !ready {
-			if err := w.Close(); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-			}
-		}
-	}()
-	if _, ok := Relative(real, dir); ok {
-		return nil, errors.New("workspace and overlay paths must be non-overlapping")
-	}
-	for _, path := range []string{w.upper, w.Mount} {
-		if err := os.MkdirAll(path, 0700); err != nil {
-			return nil, err
-		}
-	}
-	server, err := mountCOW(w.Mount, real, w.upper)
-	if err != nil {
-		return nil, err
-	}
-	w.server = server
-	ready = true
-	return w, nil
-}
-
-func prepareMountDir(key, unmount string) (string, *os.File, error) {
-	if key != "" {
-		base := filepath.Join(os.TempDir(), fmt.Sprintf("acprouter-%d", os.Getuid()))
-		if err := ensureUserDir(base); err == nil {
-			sum := sha256.Sum256([]byte(key))
-			id := hex.EncodeToString(sum[:8])
-			lockFile, ok, lockErr := tryFlock(filepath.Join(base, id+".lock"))
-			if lockErr == nil && ok {
-				dir := filepath.Join(base, id)
-				if err := cleanStaleMountDir(dir, unmount); err != nil {
-					_ = lockFile.Close()
-					return "", nil, err
-				}
-				return dir, lockFile, nil
-			}
-		}
-	}
-	dir, err := os.MkdirTemp("", "acprouter-")
-	return dir, nil, err
-}
-
-func cleanStaleMountDir(dir, unmount string) error {
-	viewDir := filepath.Join(dir, "view")
-	if entries, err := os.ReadDir(viewDir); err == nil {
-		for _, entry := range entries {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = exec.CommandContext(ctx, unmount, "-uz", filepath.Join(viewDir, entry.Name())).Run()
-			cancel()
-		}
-	}
-	return os.RemoveAll(dir)
+	return openPlatformWorkspace(ctx, filepath.Clean(cwd), real, key)
 }
 
 func (w *Workspace) Close() error {
-	if w.lock != nil {
-		defer func() {
-			_ = w.lock.Close()
-			w.lock = nil
-		}()
+	if w.close != nil {
+		closeWorkspace := w.close
+		w.close = nil
+		return closeWorkspace()
 	}
-	if w.server != nil {
-		if err := w.server.Unmount(); err != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-			_ = exec.CommandContext(ctx, w.unmount, "-uz", w.Mount).Run()
-			cancel()
-		}
-		w.server.Wait()
-		w.server = nil
-		// Wait until the mount point returns to the parent filesystem before removing the overlay directory,
-		// otherwise removing an active mount leaves behind an uncleaned mount point.
-		parent, err := os.Stat(filepath.Dir(w.Mount))
-		current, statErr := os.Stat(w.Mount)
-		if err != nil || statErr != nil || !sameDevice(parent, current) {
-			return fmt.Errorf("could not unmount %s; overlay kept at %s", w.Mount, w.dir)
-		}
-	}
-	return os.RemoveAll(w.dir)
+	return nil
 }
 
 func Relative(root, path string) (string, bool) {

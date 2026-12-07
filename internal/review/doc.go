@@ -1,5 +1,5 @@
-// Package review provides an isolated in-process Go FUSE copy-on-write overlay workspace for each backend session.
-// It mounts a zero-cache passthrough lower view over the real workspace so external changes appear live without copying
-// untouched files, keeps all agent writes isolated in upper, diffs changes at turn end, sends plain text edits back
-// to the client for review, and exports patches when manual handling is required.
+// Package review provides per-session copy-on-write workspaces for backend tools.
+// Linux uses an in-process FUSE overlay with live lower reads. macOS uses APFS
+// clones and FSEvents to synchronize clean paths at turn boundaries. Both backends
+// rewrite ACP paths and send text changes to the client for review.
 package review

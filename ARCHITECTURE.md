@@ -9,14 +9,14 @@
 - 对 ACP 客户端（Zed）暴露一个 Agent。
 - 对内启动并复用多种后端（Claude Code、Codex、Cursor、Antigravity、WorkBuddy Code）。
 - 维护统一会话 ID 与各后端原生会话 ID 的绑定。
-- 可选使用 Linux FUSE overlay 隔离一次回合内的文件改动，再回写给客户端审核。
+- Review 用 Linux FUSE 或 macOS APFS 克隆隔离会话文件改动，再把文本回写给客户端审核。
 
 进程形态分两层：
 
 ```
 Zed（ACP 客户端）
   └─ acp-router connect      每连接一个，stdio ↔ Unix socket 桥接
-       └─ acp-router daemon  常驻，持有共享后端、会话路由和 FUSE 工作区
+       └─ acp-router daemon  常驻，持有共享后端、会话路由和 Review 工作区
             ├─ pool           普通会话：每种后端一个共享进程
             └─ backend.Process Review 会话：每条后端会话独立进程
 ```
@@ -38,7 +38,7 @@ Zed（ACP 客户端）
 │   ├── daemon/              Unix socket 服务、连接装配、预热
 │   ├── pool/                跨客户端共享后端进程与会话归属路由
 │   ├── session/             每连接的会话路由、会话状态机、历史与配置
-│   ├── review/              FUSE overlay 工作区、路径转换、改动回写
+│   ├── review/              Review 工作区、路径转换、改动回写
 │   └── skill/               SKILL.md 发现、命令发布、参数展开
 ├── config/                  示例 Zed Agent 配置
 ├── bin/                     构建产物（git 忽略）
@@ -110,10 +110,10 @@ Zed（ACP 客户端）
 
 | 文件 | 职责 |
 | --- | --- |
-| `service.go` | `ServeBackends`：Review 模式下先检查 FUSE 环境；解析后端定义；为每种后端创建一个 `pool.Pool`；用池包装后的定义替换原始定义；开启 `KeepBackendsWarm` 并把 `ModelCatalog` 指向池缓存的模型目录；启动 `Serve`；`prewarmBackends` 并行预热，35 秒超时 |
+| `service.go` | `ServeBackends`：Review 模式下先检查平台环境；解析后端定义；为每种后端创建一个 `pool.Pool`；用池包装后的定义替换原始定义；开启 `KeepBackendsWarm` 并把 `ModelCatalog` 指向池缓存的模型目录；启动 `Serve`；`prewarmBackends` 并行预热，35 秒超时 |
 | `socket.go` | `Serve`：创建 0700 目录和 0600 socket，accept 后每连接一个 goroutine，支持 `prepare` 启动前钩子；`readClientOptions` 支持以 NUL 开头的一行 JSON 作为连接级覆盖（backend / hideTools / review）；`Connect` 把 stdio 与 socket 双向拷贝；`Dial` 连接私有 socket |
 
-**关键选择**：普通会话使用共享池；Review 会话使用未池化的定义，因为工具的进程 cwd 必须落在该会话自己的 overlay 挂载里。
+**关键选择**：普通会话使用共享池；Review 会话使用未池化的定义，因为工具的进程 cwd 必须落在该会话自己的工作区里。
 
 ### 3.6 `internal/pool/` — 共享后端池
 
@@ -149,7 +149,7 @@ Zed（ACP 客户端）
 
 | 文件 | 职责 |
 | --- | --- |
-| `backend_session.go` | `connection` 表示一条后端连接及其状态（配置快照、命令列表、回放、工具过滤、Review 工作区）；`openBackend` 负责 Review 挂载与参数改写、启动后端、接管后端消息、初始化/恢复会话、下发审批模式 |
+| `backend_session.go` | `connection` 表示一条后端连接及其状态（配置快照、命令列表、回放、工具过滤、Review 工作区）；`openBackend` 负责打开 Review 工作区与改写参数、启动后端、接管后端消息、初始化/恢复会话、下发审批模式 |
 | `backend_selection.go` | `selectBackend` 复用 warm 连接或新建；`activateBackend` 把旧连接标记为 parked 或关闭；`saveBinding` 持久化原生会话绑定；`closeBackends` / `waitBackends` |
 | `requests.go` | 方法级语义入口：`session/close`、`session/replace_backend`、统一模型切换、后端切换、普通配置透传、`session/prompt`（先展开 Skill 再进入 `turn.go`） |
 | `models.go` | 统一模型目录 `acpcli/model`：把各后端模型聚合成 `backend/model` 形式的选项；`setUnifiedModel` 负责切换/替换时打开或复用目标后端会话 |
@@ -173,14 +173,16 @@ Zed（ACP 客户端）
 | --- | --- |
 | `skills.go` | 合并本地 Skill 命令与后端 `availableCommands`（给 ACP 客户端展示时去掉 `$` 前缀）；`expandSkill` 只处理第一个文本块；`nativeSkillPrompt` 把 `/name` 改写为 Codex 风格的 `$name` |
 
-### 3.8 `internal/review/` — FUSE 隔离工作区与改动回写
+### 3.8 `internal/review/` — Review 隔离工作区与改动回写
 
 **职责**：让 Agent 在 overlay 里读写，回合结束后只把普通文本改动回写给客户端或真实工作区。
 
 | 文件 | 职责 |
 | --- | --- |
 | `fuse.go` | 基于 `go-fuse/v2` 实现内嵌写时复制（COW）FUSE 文件系统：未修改路径零缓存（`EntryTimeout`/`AttrTimeout`/`NegativeTimeout` 均为 `0`，不开 `FOPEN_KEEP_CACHE`）直通真实目录，写入与 `.wh.<name>` / `.wh..wh.opq` 删除标记隔离在 `upper` |
-| `workspace.go` | `Check` 校验 Linux、`fusermount3`、`/dev/fuse`；`Open` / `OpenKeyed` 挂载内嵌 COW FUSE（真实目录作 lower，upper 在临时目录）；keyed 模式用 SHA-256 生成确定性目录并加锁，清理残留挂载；`Close` 卸载并删除；`regular` 拒绝符号链接和特殊文件；单文件上限 8 MiB；排除 `.git`、`node_modules`、`.venv` |
+| `workspace.go` / `workspace_keyed.go` | 共用路径检查和工作区生命周期，确定性目录加锁，以及按文件类型和大小限制 ACP 文件读写 |
+| `workspace_linux.go` | 检查 `/dev/fuse` 和 `fusermount3`，挂载和清理 Linux COW 视图 |
+| `workspace_darwin.go` / `events_darwin.go` / `clone.go` | 在同卷建立 APFS 克隆，通过 FSEvents 与元数据快照在回合间刷新未修改路径，保留 Agent 草稿 |
 | `protocol.go` | `ToBackend` / `ToClient` 递归改写所有嵌套字符串中的路径（含 `file://` URI、嵌入路径），避免 Mount/Real 路径泄漏；`RewriteText` 处理流式文本的跨块路径；`FileRequest` 实现后端发起的 `fs/read_text_file` / `fs/write_text_file`，限制在挂载内并校验 UTF-8 |
 | `turn.go` | `Begin` 清理已完成回写的 `refresh` 条目并快照真实目录、upper 目录和 `.git`；`Finish` 对比 upper，非重叠文本冲突先通过 `git merge-file` 三方合并，普通写入通过 `fs/write_text_file` 回写，未并发修改的删除直接移除真实文件，重叠冲突导出补丁交由人工处理 |
 | `index.go` | 读取 `.git/index` 与 HEAD 提交、列举脏路径，以及调用 `git merge-file` 进行三方文本自动合并 |
@@ -191,7 +193,7 @@ Zed（ACP 客户端）
 **回写流程**：
 
 ```
-Agent 在内嵌 COW FUSE 中读写（未覆盖读直通真实目录，写入落入 upper）
+Agent 在 Linux FUSE 或 macOS APFS 工作区中读写
   → Finish 对比 upper 与基线
   → 普通 UTF-8 文本（含非重叠并发三方合并）：fs/write_text_file 发给客户端（Zed 显示 Review Changes）
   → 已删除路径（未并发修改）：直接从真实工作区删除；存在重叠文本冲突：导出 .patch 提示人工 git apply
@@ -301,4 +303,4 @@ cmd/acp-router
 4. **`expandSkill` 只处理第一个文本块**：一个 prompt 里如果有多个文本块，只有第一个会被尝试展开。
 5. **共享池与 Review 的取舍**：普通会话共享进程以降低启动成本；Review 必须独立进程，因为工具继承进程 cwd。修改连接装配逻辑时不要破坏这个区分。
 6. **历史依赖标记**：跨后端恢复依赖提示词里的 `[acpcli session … turn …]` 标记。修改提示词构造或历史回放时，需要同步维护 `markPrompt` / `indexReplay`。
-7. **测试约定**：`make test` 会跑竞态检测；真实 FUSE 回写用例需要 Linux、`/dev/fuse` 和 `fusermount3`。
+7. **测试约定**：`make test` 会跑竞态检测；真实 FUSE 用例需要 Linux、`/dev/fuse` 和 `fusermount3`。macOS 克隆用例需要 APFS 和启用 cgo 的构建。

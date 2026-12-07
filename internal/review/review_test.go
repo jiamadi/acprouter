@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,9 @@ import (
 )
 
 func TestFinishSyncsGitWithoutSendingToReviewWriter(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
 	real := t.TempDir()
 
 	for _, dir := range []string{
@@ -94,6 +98,9 @@ func TestFinishSyncsGitWithoutSendingToReviewWriter(t *testing.T) {
 }
 
 func TestFinishAppliesGitRefDeletions(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
 	real := t.TempDir()
 
 	for _, rel := range []string{
@@ -145,6 +152,9 @@ func TestFinishAppliesGitRefDeletions(t *testing.T) {
 }
 
 func TestFinishDetectsExternalGitConflictAndCancelledTurn(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
 	real := t.TempDir()
 
 	refReal := filepath.Join(real, ".git", "refs", "heads", "main")
@@ -191,6 +201,9 @@ func TestFinishDetectsExternalGitConflictAndCancelledTurn(t *testing.T) {
 }
 
 func TestOpenGitAddCommitAndRefreshInOverlay(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
 	if err := review.Check(); err != nil {
 		t.Skipf("review workspace unavailable: %v", err)
 	}
@@ -746,6 +759,9 @@ func openWorkspace(t *testing.T, cwd string) *review.Workspace {
 }
 
 func TestFinishSynchronizesNestedGitBranch(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git required")
 	}
@@ -1177,6 +1193,9 @@ func TestFinishMergesConcurrentNonOverlappingEdits(t *testing.T) {
 }
 
 func TestMountSeesMidTurnRealChangesLive(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
 	real := t.TempDir()
 	write := func(path, content string) {
 		t.Helper()
@@ -1402,6 +1421,9 @@ func TestOverlayCopyOnWriteIsolationAndOperations(t *testing.T) {
 }
 
 func TestFinishGitStatusAndExternalFetchDuringTurn(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
 	if _, err := exec.LookPath("git"); err != nil {
 		t.Skip("git required")
 	}
@@ -1558,16 +1580,108 @@ func TestOverlayConcurrentAccessSpecialPathAndGoTest(t *testing.T) {
 	default:
 	}
 
-	// After writer finishes, shared.txt must reflect the final real value live.
-	if got, err := os.ReadFile(filepath.Join(w.Mount, "shared.txt")); err != nil || string(got) != "seed-40" {
-		t.Fatalf("final live shared.txt = %q, %v", got, err)
+	wantShared := "seed-40"
+	if runtime.GOOS == "darwin" {
+		wantShared = "seed-0"
+	}
+	if got, err := os.ReadFile(filepath.Join(w.Mount, "shared.txt")); err != nil || string(got) != wantShared {
+		t.Fatalf("shared.txt before Finish = %q, %v; want %q", got, err, wantShared)
 	}
 	if err := w.Finish(turn, true, func(path, content string) error {
 		return os.WriteFile(path, []byte(content), 0644)
 	}); err != nil {
 		t.Fatalf("Finish failed: %v", err)
 	}
+	if _, err := w.Begin(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(w.Mount, "shared.txt")); err != nil || string(got) != "seed-40" {
+		t.Fatalf("shared.txt after next Begin = %q, %v", got, err)
+	}
 	if got, err := os.ReadFile(filepath.Join(real, "val.go")); err != nil || !strings.Contains(string(got), "return 2") {
 		t.Fatalf("real val.go = %q, %v", got, err)
+	}
+}
+
+func TestMacCloneIsolationAndRefresh(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("requires macOS APFS and FSEvents")
+	}
+	real := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	write := func(path, content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(path, want string) {
+		t.Helper()
+		if got, err := os.ReadFile(path); err != nil || string(got) != want {
+			t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
+		}
+	}
+	write(outside, "outside")
+	write(filepath.Join(real, "draft.txt"), "original")
+	write(filepath.Join(real, "external.txt"), "before")
+	if err := os.Symlink(outside, filepath.Join(real, "external-link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(real, "draft.txt"), filepath.Join(real, "internal-link")); err != nil {
+		t.Fatal(err)
+	}
+	w := openWorkspace(t, real)
+	turn, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(w.Mount, "internal-link"), "draft")
+	check(filepath.Join(real, "draft.txt"), "original")
+	if _, err := os.Lstat(filepath.Join(w.Mount, "external-link")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("external symlink should be absent from the clone, got %v", err)
+	}
+	write(filepath.Join(real, "external.txt"), "between turns")
+	check(filepath.Join(w.Mount, "external.txt"), "before")
+	check(outside, "outside")
+	neverWrite := func(path, _ string) error {
+		t.Fatalf("unexpected Review write for %s", path)
+		return nil
+	}
+	if err := w.Finish(turn, false, neverWrite); err != nil {
+		t.Fatal(err)
+	}
+	next, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(filepath.Join(w.Mount, "draft.txt"), "draft")
+	check(filepath.Join(w.Mount, "external.txt"), "between turns")
+	nested := filepath.Join(w.Mount, "new")
+	if err := os.Mkdir(nested, 0700); err != nil {
+		t.Fatal(err)
+	}
+	write(filepath.Join(nested, "file.txt"), "review")
+	var writes []string
+	if err := w.Finish(next, true, func(path, content string) error {
+		writes = append(writes, path)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			return err
+		}
+		return os.WriteFile(path, []byte(content), 0600)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	added := filepath.Join(real, "new", "file.txt")
+	if len(writes) != 1 || writes[0] != added {
+		t.Fatalf("Review writes = %v; want [%s]", writes, added)
+	}
+	write(added, "editor updated")
+	third, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(filepath.Join(nested, "file.txt"), "editor updated")
+	if err := w.Finish(third, true, neverWrite); err != nil {
+		t.Fatal(err)
 	}
 }

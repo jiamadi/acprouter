@@ -17,7 +17,7 @@
 - **一个入口，多后端切换**：发送首条消息前按线程选择后端，或在对话过程中直接通过统一模型菜单跨后端切换模型，同时保持稳定的统一 `sessionId`。
 - **常驻服务与共享进程池**：`acp-router daemon` 为每种后端维护一个常驻共享进程（`internal/pool`），跨工作区、跨窗口复用，省去反复冷启动和握手耗时。
 - **会话持久化与跨后端交接**：支持 `reference`（拼接后端原生回放）和 `archive`（本地归档回放）两种历史模式；跨后端切换时自动注入近期未同步对话作为引用上下文。
-- **Linux FUSE Review 隔离模式**：可选为每条会话挂载独立的内嵌写时复制 FUSE 工作区（`go-fuse`，`connect --review`），未修改读取零缓存直通真实目录，回合结束后只把普通 UTF-8 文本改动回写到 Zed 的 **Review Changes** 面板审核。
+- **Review 隔离模式**：每条会话使用独立的写时复制工作区，并把 UTF-8 文本改动送到 Zed 的 **Review Changes** 面板（`connect --review`）。Linux 使用内嵌 FUSE 实时读取原目录，macOS 使用原生 APFS 克隆和 FSEvents。
 - **统一审批、工具过滤、图片与 Skill**：统一控制 `ask` / `edit` / `full` 审批层级，按类别隐藏工具卡（`--hide-tools`），原样透传图片附件，并将工作区 `.claude/skills/` 发布为斜杠命令。
 
 <p align="center">
@@ -44,10 +44,10 @@
 
 ### 前置条件
 
-- **操作系统**：支持 **Linux** 原生环境，或 **Windows（通过 WSL2）**。**macOS** 与**纯原生 Windows（`.exe`）当前暂不支持**（`internal/review` 目前直接依赖 Linux `/dev/fuse`、`fusermount3` 及 `go-fuse` 的 Linux 系统调用）。
+- **操作系统**：Linux、macOS，或通过 WSL2 使用 Windows。
 - **Go 1.26+**、**Make** 和 [Zed](https://zed.dev/docs/ai/external-agents)（或其他 ACP v1 客户端）
 - 至少安装并登录上述一个后端 CLI
-- *（可选，仅 FUSE Review 模式需要）* 可用 `/dev/fuse` 与 `fusermount3`（Ubuntu / Debian / WSL2 可通过 `sudo apt install fuse3` 安装；WSL2 具体用法见 [FUSE Review 隔离工作区指南](docs/fuse-review.zh-CN.md)）
+- *（可选，仅 Review 模式需要）* Linux / WSL2 需要 `/dev/fuse` 和 `fusermount3`。macOS 需要 APFS 工作区和启用 cgo 的构建。详见 [Review 隔离工作区指南](docs/fuse-review.zh-CN.md)。
 
 ### 1. 构建
 
@@ -113,7 +113,7 @@ flowchart LR
     Router --> Store["会话注册表 (JSON)"]
     Router -->|"普通会话"| Pool["共享后端池（每类 CLI 一个）"]
     Router -->|"Review 会话"| Isolated["独立后端进程"]
-    Isolated --> Overlay["内嵌 COW FUSE（go-fuse）"]
+    Isolated --> Overlay["Linux FUSE / macOS APFS"]
     Workspace["真实工作区"] -->|"零缓存直通读（lower）"| Overlay
     Overlay -->|"回合结束 upper diff"| Router
     Router -.->|"fs/write_text_file"| Zed
@@ -126,14 +126,14 @@ flowchart LR
 | 主题 | 简体中文 | English |
 | --- | --- | --- |
 | 配置参数、审批策略、Skill 与 SSH 远程指南 | [docs/configuration.zh-CN.md](docs/configuration.zh-CN.md) | [docs/configuration.md](docs/configuration.md) |
-| FUSE Review 隔离工作区指南 | [docs/fuse-review.zh-CN.md](docs/fuse-review.zh-CN.md) | [docs/fuse-review.md](docs/fuse-review.md) |
+| Review 隔离工作区指南 | [docs/fuse-review.zh-CN.md](docs/fuse-review.zh-CN.md) | [docs/fuse-review.md](docs/fuse-review.md) |
 | 架构设计与包职责说明 | [docs/architecture.zh-CN.md](docs/architecture.zh-CN.md) | [docs/architecture.md](docs/architecture.md) |
 
 ---
 
 ## 待办与规划
 
-- [ ] **macOS 与原生 Windows 支持**：拆分 `go-fuse` 的 Linux 编译约束，先恢复 macOS/Windows 下普通（非 `--review`）模式的编译与运行，并补充 macOS 免内核扩展的 Review 隔离方案（如 APFS `clonefile` 写时复制沙盒或纯 Go 本地 NFSv3 环回挂载）以及 Windows 原生路径桥接/沙盒兜底。
+- [ ] **原生 Windows Review 支持**：为 Windows 实现原生隔离工作区。
 - [ ] **Review 挂载回收与草稿保留 7 天**：会话关闭或断线后保存未确认写回的文本改动、基线和删除记录并回收临时挂载；daemon 启动和运行期清理无主挂载，7 天内续聊可恢复草稿，过期自动清理。
 - [ ] **Review FUSE 查找与路径解析性能优化**：将 `cowNode.Lookup` 热路径改为 `RLock`（仅新建子节点或 copy-up 提升时升级写锁），并在上级目录于 `upper` 中不存在时让 `resolveLocked` 直接短路回退到 `lower`。
 - [ ] **WorkBuddy 共享 Skill**：发现 `~/.agents/skills/` 中可手动调用的 Skill 并注册到 Zed 斜杠菜单，支持带参数调用。

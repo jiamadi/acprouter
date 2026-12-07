@@ -1,8 +1,8 @@
-# FUSE Review 隔离工作区指南
+# Review 隔离工作区指南
 
 [English](fuse-review.md) | [简体中文](fuse-review.zh-CN.md)
 
-FUSE Review 模式基于内嵌 Linux FUSE 写时复制文件系统为每次会话提供隔离工作区：未修改的读取零缓存直通真实工作区，Agent 的读写和命令执行只落入临时 `upper` 层，回合结束后再由路由器提取文本改动，通过 `fs/write_text_file` 交给 Zed 的 **Review Changes** 面板审核，而不会直接改坏真实工作区。
+Review 模式为每条会话提供独立的写时复制工作区模式为每条会话提供独立的写时复制工作区，并在回合结束后将文本改动通过并在回合结束后将文本改动通过 `fs/write_text_file` 送到送到 Zed 的 **Review Changes** 面板。Linux 使用内嵌 FUSE面板。Linux 使用内嵌 FUSE，macOS 使用原生 APFS 克隆macOS 使用原生 APFS 克隆。
 
 ## 1. 环境要求与平台支持
 
@@ -25,10 +25,14 @@ command -v fusermount3
   2. 在 WSL2 终端安装 `fuse3`（`sudo apt update && sudo apt install -y fuse3`）、Go 以及所需后端 CLI（如 `codex`、`claude`、`cursor` 等）。
   3. 代码仓库请放在 **WSL2 的 Linux 目录**（例如 `~/code/repo`），不要放在 `/mnt/c/...`，以免经由 9P 访问 NTFS 带来明显性能损耗以及权限/文件锁差异。
   4. 在 WSL2 内编译并启动 `acp-router`，然后用 Windows 版 Zed 通过 **WSL Remote** 打开该 WSL2 目录（暂不支持在未走 WSL Remote 时用 Windows 本机打开 `C:\...` 目录并跨 `wsl.exe` 调用，因为当前未实现 `C:\` ↔ `/mnt/<drive>` 路径双向改写）。
-- **macOS 与纯原生 Windows**：**当前暂不支持。**
-  - **macOS** 不自带 `/dev/fuse`（使用 `macFUSE` 需手动安装并放开内核扩展安全策略；免驱动的 APFS `clonefile` 或内嵌本地 NFSv3 环回挂载方案已列入 TODO，尚未实现）。
-  - **纯原生 Windows** 没有 POSIX `/dev/fuse`（ProjFS / WinFsp / 沙盒副本方案尚未实现）。
-  - 同时当前 `internal/review` 直接引用了 `go-fuse/v2` 与 Linux 系统调用，未做非 Linux 编译隔离，因此暂不支持直接编译 macOS / Windows 二进制。
+- **macOS**：项目须位于 APFS 卷，安装 Apple 命令行工具后执行 `CGO_ENABLED=1 make build`。克隆需要同卷、项目目录之外的可写临时目录，优先使用系统临时目录，否则尝试项目的父目录。无需安装 FUSE 驱动。
+- **原生 Windows**：通过 WSL2 使用 Review。
+
+macOS 使用 `clonefile` 克隆普通文件。FSEvents 记录真实目录的变更，路由器在下一轮提示前刷新 Agent 未修改的路径，并通过元数据扫描补上尚未到达或丢失的事件。回合进行中，Agent 继续使用自己的副本，有冲突的草稿保留在副本内。`.git`、`node_modules` 和 `.venv` 只在会话开始时克隆，后续不参与增量同步，Git 元数据改动留在副本内。可解析到项目内的符号链接会改指向副本，外部、悬空链接及 Git worktree 指针会被跳过。Review 隔离项目工作目录，不限制 Shell 命令访问其他路径。
+- **macOS**：项目须位于 APFS 卷，安装 Apple 命令行工具后执行 `make build`。如果缺少 macOS SDK，默认构建会提示并生成普通模式二进制。需要明确要求构建 Review 时，执行 `CGO_ENABLED=1 make build`，工具链有问题会直接报错。克隆需要同卷、项目目录之外的可写临时目录，优先使用系统临时目录，否则尝试项目的父目录。无需安装 FUSE 驱动。
+- **原生 Windows**：通过 WSL2 使用 Review。
+
+macOS 使用 `clonefile` 克隆普通文件。FSEvents 记录真实目录的变更，路由器在下一轮提示前刷新 Agent 未修改的路径，并通过元数据扫描补上尚未到达或丢失的事件。回合进行中，Agent 继续使用自己的副本，有冲突的草稿保留在副本内。`.git`、`node_modules` 和 `.venv` 只在会话开始时克隆，后续不参与增量同步，Git 元数据改动留在副本内。可解析到项目内的符号链接会改指向副本，外部、悬空链接及 Git worktree 指针会被跳过。Review 隔离项目工作目录，不限制 Shell 命令访问其他路径。
 
 ## 2. 启用方式
 
@@ -54,7 +58,7 @@ command -v fusermount3
 
 也可以用 `daemon --review` 全局默认开启，然后在某个连接上用 `connect --review=false` 单独关闭。
 
-## 3. 工作原理
+## 3. Linux FUSE 工作原理
 
 `internal/review` 使用基于 `go-fuse/v2` 的进程内写时复制（COW）FUSE 文件系统，替代了原先的外部 `fuse-overlayfs` 进程：
 
@@ -84,7 +88,7 @@ command -v fusermount3
 
 ## 4. 回写规则与补丁兜底
 
-- **自动回写范围**：单个不超过 **8 MiB** 的普通 UTF-8 文本文件通过 `fs/write_text_file` 送入编辑器 Review，非重叠的并发编辑会先通过 `git merge-file` 自动三方合并。二进制文件改动与发生变更的 `.git` 目录直接同步写回（不阻断无关子仓库）。已有文件保留原权限，符号链接需手动处理。
+- **自动回写范围**：单个不超过 **8 MiB** 的普通 UTF-8 文本文件通过 `fs/write_text_file` 送入编辑器 Review，非重叠的并发编辑会先通过 `git merge-file` 自动三方合并。二进制文件改动直接写回。Linux 还会同步二进制文件改动直接写回。Linux 还会同步 `.git` 改动改动。已有文件保留原权限，符号链接需手动处理。
 - **删除和重命名**：在正式分区未并发修改的前提下，被删除的文件（含重命名的旧路径）会直接从真实工作区删除，不再保留 0 字节空文件；重命名的新文件则正常走文本回写。重叠的文本并发编辑会导出补丁供人工审核：
 
 ```sh
