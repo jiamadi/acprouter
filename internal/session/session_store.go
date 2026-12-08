@@ -2,13 +2,11 @@ package session
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
-	"syscall"
 )
 
 type sessionRecord struct {
@@ -85,7 +83,7 @@ func (store Store) List() ([]sessionRecord, error) {
 	return records, nil
 }
 
-// lock uses flock to guard a session record against concurrent writes from multiple frontends.
+// lock takes an exclusive file lock to guard a session record against concurrent writes from multiple frontends.
 // The lock is kept even without an active backend connection because turn indices and handoff state are shared state.
 func (store Store) lock(id string) (func(), error) {
 	if store == "" {
@@ -102,12 +100,13 @@ func (store Store) lock(id string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	unlock, contended, err := lockSessionFile(file)
+	if err != nil {
 		_ = file.Close()
-		if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) {
+		if contended {
 			return nil, fmt.Errorf("claim session %s: locked by another process (%w)", id, err)
 		}
 		return nil, fmt.Errorf("claim session %s: %w", id, err)
 	}
-	return func() { _ = file.Close() }, nil
+	return unlock, nil
 }
