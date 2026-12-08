@@ -6,7 +6,7 @@ require gopkg.in/yaml.v3 v3.0.1
 
 require (
 	github.com/urfave/cli/v3 v3.3.0
-	golang.org/x/sys v0.28.0
+	golang.org/x/sys v0.44.0
 )
 
 require github.com/hanwen/go-fuse/v2 v2.12.1
