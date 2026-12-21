@@ -85,7 +85,7 @@ func (s *session) prompt(b *connection, params acp.Object, userText string, orig
 		t.mu.Unlock()
 		return acp.Raw(map[string]string{"stopReason": "cancelled"}), nil
 	}
-	var index int
+	var index, previousNumber int
 	if s.tracksHistory() {
 		if len(s.History) != 0 && s.History[len(s.History)-1].Pending {
 			t.mu.Unlock()
@@ -93,7 +93,7 @@ func (s *session) prompt(b *connection, params acp.Object, userText string, orig
 		}
 		index = len(s.History)
 		number := s.nextTurn()
-		previousNumber := s.LastTurn
+		previousNumber = s.LastTurn
 		s.LastTurn = number
 		if s.router.options.Archive {
 			t.events = originalPrompt
@@ -116,6 +116,12 @@ func (s *session) prompt(b *connection, params acp.Object, userText string, orig
 		s.markStarted()
 		t.backend = b
 		t.reviewOpen = reviewTurn != nil
+	} else if s.tracksHistory() {
+		s.History = s.History[:index]
+		s.LastTurn = previousNumber
+		if saveErr := s.saveBinding(b.spec, b.nativeID); saveErr != nil {
+			log.Printf("history rollback save failed session=%s code=%d", s.id, saveErr.Code)
+		}
 	}
 	t.mu.Unlock()
 	if err != nil {
@@ -147,23 +153,25 @@ func (s *session) prompt(b *connection, params acp.Object, userText string, orig
 			}
 		}
 	}
-	if err == nil && s.tracksHistory() {
+	if s.tracksHistory() {
 		t.mu.Lock()
 		assistant := t.assistant.String()
 		events := slices.Clone(t.events)
 		t.mu.Unlock()
 		turn := &s.History[index]
 		turn.Pending = false
-		turn.Cancelled = acp.Decode[string](acp.Decode[acp.Object](result)["stopReason"]) == "cancelled"
+		turn.Cancelled = err != nil || acp.Decode[string](acp.Decode[acp.Object](result)["stopReason"]) == "cancelled"
 		turn.Events = events
 		if !turn.Cancelled {
 			s.rememberTurn(handoffTurn{Number: turn.Number, User: userText, Assistant: assistant})
 			s.Native[b.spec.ID] = nativeBinding{ID: b.nativeID, Seen: turn.Number}
 		}
 		if saveErr := s.saveBinding(b.spec, b.nativeID); saveErr != nil {
-			turn.Pending = true
 			log.Printf("history save failed session=%s code=%d", s.id, saveErr.Code)
-			return nil, saveErr
+			if err == nil {
+				turn.Pending = true
+				return nil, saveErr
+			}
 		}
 	}
 	if writebackErr != nil {

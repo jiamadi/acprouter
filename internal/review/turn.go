@@ -174,7 +174,7 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 		}
 		writes = changes
 		for rel, old := range t.upper {
-			if upper[rel] == nil && old.Mode().IsRegular() && t.real[rel] != nil {
+			if upper[rel] == nil && removableEntry(old.Mode()) && t.real[rel] != nil {
 				deletions = append(deletions, rel)
 			}
 		}
@@ -185,21 +185,39 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 			return err
 		}
 	}
+	var committedHeads map[string]string
 	if apply && w.clone == nil {
 		if err := w.finishGit(t, false); err != nil {
 			return err
 		}
+		committedHeads = w.committedOverlayHeads(t)
 	}
 	var failures []error
+	var directWrites []directWrite
 	for _, rel := range writes {
-		if err := w.replay(t, rel, apply, write); err != nil {
+		dw, err := w.replay(t, rel, apply, committedHeads, write)
+		if err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", rel, err))
+			continue
+		}
+		if dw != nil {
+			directWrites = append(directWrites, *dw)
 		}
 	}
 	if len(failures) != 0 {
 		return errors.Join(failures...)
 	}
 	if apply {
+		for _, dw := range directWrites {
+			if err := w.writeUnreviewed(t, dw.rel, bytes.NewReader(dw.data), dw.mode); err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", dw.rel, err))
+			} else {
+				w.refresh[dw.rel] = true
+			}
+		}
+		if len(failures) != 0 {
+			return errors.Join(failures...)
+		}
 		// Write destinations first, so a failed addition cannot clear its source.
 		if len(deletions) != 0 {
 			for _, rel := range deletions {
@@ -218,6 +236,12 @@ func (w *Workspace) Finish(t *Turn, apply bool, write func(string, string) error
 	return nil
 }
 
+type directWrite struct {
+	rel  string
+	data []byte
+	mode fs.FileMode
+}
+
 func (w *Workspace) deleteFile(t *Turn, rel string) error {
 	if _, err := os.Lstat(filepath.Join(w.Mount, rel)); !isMissingPathErr(err) {
 		return errors.New("overlay deletion is inconsistent with the mounted workspace")
@@ -229,122 +253,113 @@ func (w *Workspace) deleteFile(t *Turn, rel string) error {
 	return nil
 }
 
-func (w *Workspace) replay(t *Turn, rel string, apply bool, write func(string, string) error) error {
+func (w *Workspace) replay(t *Turn, rel string, apply bool, committedHeads map[string]string, write func(string, string) error) (*directWrite, error) {
 	info, err := regular(w.Mount, rel)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	root, err := os.OpenRoot(w.Mount)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer root.Close()
 	file, err := root.Open(rel)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer file.Close()
 	opened, err := file.Stat()
 	if err != nil || !same(info, opened) {
-		return errors.New("overlay file changed during writeback")
+		return nil, errors.New("overlay file changed during writeback")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, MaxTextSize+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
-	text := data
-	if len(data) > MaxTextSize && int64(len(data)) < info.Size() {
-		// The read cap may split a multi-byte UTF-8 rune at the end;
-		// back up to the start of the last complete rune to avoid decoding invalid bytes.
-		end := len(text) - 1
-		for end > 0 && !utf8.RuneStart(text[end]) && len(text)-end < utf8.UTFMax {
-			end--
-		}
-		if !utf8.FullRune(text[end:]) {
-			text = text[:end]
-		}
-	}
-	if !utf8.Valid(text) || bytes.IndexByte(text, 0) >= 0 {
+	if len(data) > MaxTextSize || !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		if !apply {
-			return nil
+			return nil, nil
 		}
 		if _, err := file.Seek(0, io.SeekStart); err != nil {
-			return err
+			return nil, err
 		}
 		if err := w.writeUnreviewed(t, rel, file, info.Mode()); err != nil {
-			return err
+			return nil, err
 		}
-		if w.clone != nil {
-			w.refresh[rel] = true
-		}
-		return nil
-	}
-	if len(data) > MaxTextSize {
-		return fmt.Errorf("file exceeds %d bytes", MaxTextSize)
+		w.refresh[rel] = true
+		return nil, nil
 	}
 	path := filepath.Join(w.Real, rel)
 	current, err := regular(w.source, rel)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
+		return nil, err
 	}
+	committed := apply && w.isCommittedInHead(committedHeads, rel, data)
 	// Existing files are replayed as text only. Keep the real file's mode.
-	if current == nil && info.Mode().Perm()&0111 != 0 {
-		return errors.New("permission changes stay in the isolated workspace")
+	if current == nil && info.Mode().Perm()&0111 != 0 && !committed {
+		return nil, errors.New("permission changes stay in the isolated workspace")
 	}
 	var original []byte
-	if current != nil {
+	if current != nil && current.Size() <= MaxTextSize {
 		original, err = readFile(filepath.Join(w.source, rel))
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if bytes.Equal(original, data) {
 			if apply || w.clone == nil {
 				w.refresh[rel] = true
 			}
-			return nil
+			return nil, nil
 		}
 	}
 	out := data
-	if !w.sameEntry(t.real[rel], current) {
+	sameDisk := w.sameEntry(t.real[rel], current)
+	if !sameDisk {
 		if !apply {
 			if w.clone == nil {
 				w.refresh[rel] = true
 			}
-			return nil
+			return nil, nil
 		}
 		merged := false
-		if current != nil {
+		if current != nil && current.Size() <= MaxTextSize {
 			if base, ok := t.baseContent(w, rel); ok {
 				if mergedBytes, ok, mergeErr := mergeFile(original, base, data); mergeErr == nil && ok {
 					out = mergedBytes
 					merged = true
 					if bytes.Equal(original, out) {
 						w.refresh[rel] = true
-						return nil
+						return nil, nil
 					}
 				}
 			}
 		}
 		if !merged {
+			if current != nil && current.Size() > MaxTextSize {
+				return nil, errors.New("workspace changed during the prompt; overlay copy kept")
+			}
 			// Overlapping concurrent edits cannot be merged cleanly;
 			// export a patch against the current workspace contents for manual resolution or agent follow-up.
 			baseline := &Turn{real: map[string]fs.FileInfo{rel: current}}
 			patch, err := w.exportPatch(baseline, nil, []string{rel})
 			if err != nil {
-				return fmt.Errorf("workspace file changed during the prompt; overlay copy kept; could not export conflict patch: %w", err)
+				return nil, fmt.Errorf("workspace file changed during the prompt; overlay copy kept; could not export conflict patch: %w", err)
 			}
-			return fmt.Errorf("workspace file changed during the prompt; review the conflict patch at %s before applying it", patch)
+			return nil, fmt.Errorf("workspace file changed during the prompt; review the conflict patch at %s before applying it", patch)
 		}
 	}
 	if apply {
+		if sameDisk && committed {
+			return &directWrite{rel: rel, data: out, mode: info.Mode()}, nil
+		}
 		if err := write(path, string(out)); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	if apply || w.clone == nil {
 		w.refresh[rel] = true
 	}
-	return nil
+	return nil, nil
 }
 
 func (t *Turn) baseContent(w *Workspace, rel string) ([]byte, bool) {
@@ -357,18 +372,8 @@ func (t *Turn) baseContent(w *Workspace, rel string) ([]byte, bool) {
 	if t.baseDirty[rel] {
 		return nil, false
 	}
-	var bestRepo string
-	var bestGit gitTurn
-	for repoRel, g := range t.git {
-		if repoRel != "." && !strings.HasPrefix(rel, repoRel+string(filepath.Separator)) {
-			continue
-		}
-		if bestRepo == "" || len(repoRel) > len(bestRepo) {
-			bestRepo = repoRel
-			bestGit = g
-		}
-	}
-	if bestRepo == "" || bestGit.headCommit == "" {
+	bestRepo, bestGit, ok := innermostRepo(t.git, rel)
+	if !ok || bestGit.headCommit == "" {
 		return nil, false
 	}
 	localRel := rel
@@ -382,8 +387,12 @@ func (t *Turn) baseContent(w *Workspace, rel string) ([]byte, bool) {
 	return out, true
 }
 
-// writeUnreviewed copies a regular binary file or deletes a binary file through scoped filesystem handles,
-// preserving existing file permissions.
+func removableEntry(mode fs.FileMode) bool {
+	return mode.IsRegular() || mode&fs.ModeSymlink != 0
+}
+
+// writeUnreviewed copies a binary or oversized file, or removes a file or symlink through
+// scoped filesystem handles. Removing a symlink never follows its target.
 func (w *Workspace) writeUnreviewed(t *Turn, rel string, source io.Reader, mode fs.FileMode) error {
 	real, err := os.OpenRoot(w.source)
 	if err != nil {
@@ -400,14 +409,20 @@ func (w *Workspace) writeUnreviewed(t *Turn, rel string, source io.Reader, mode 
 			continue
 		}
 		info, err := dir.Lstat(part)
-		if errors.Is(err, fs.ErrNotExist) && source != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			if source == nil {
+				return nil // The requested deletion is already reflected in the real workspace.
+			}
 			if err := dir.Mkdir(part, 0755); err != nil {
 				return err
 			}
 			info, err = dir.Lstat(part)
 		}
-		if err != nil || !info.IsDir() {
-			return fmt.Errorf("%s: unsafe workspace directory", rel)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("unsafe workspace directory: %s", part)
 		}
 		next, err := dir.OpenRoot(part)
 		if err != nil {
@@ -421,6 +436,26 @@ func (w *Workspace) writeUnreviewed(t *Turn, rel string, source io.Reader, mode 
 		dir = next
 	}
 	name := filepath.Base(rel)
+	if source == nil {
+		current, err := dir.Lstat(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !w.sameEntry(t.real[rel], current) {
+			return errors.New("workspace changed during the prompt; overlay copy kept")
+		}
+		if !removableEntry(current.Mode()) {
+			return errors.New("unsupported workspace file type")
+		}
+		err = dir.Remove(name)
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
 	check := func() error {
 		current, err := dir.Lstat(name)
 		if errors.Is(err, fs.ErrNotExist) {
@@ -429,16 +464,16 @@ func (w *Workspace) writeUnreviewed(t *Turn, rel string, source io.Reader, mode 
 		if err != nil {
 			return err
 		}
-		if !w.sameEntry(t.real[rel], current) || (current != nil && !current.Mode().IsRegular()) {
-			return fmt.Errorf("%s: workspace changed during the prompt; overlay copy kept", rel)
+		if !w.sameEntry(t.real[rel], current) {
+			return errors.New("workspace changed during the prompt; overlay copy kept")
+		}
+		if current != nil && !current.Mode().IsRegular() {
+			return errors.New("unsupported workspace file type")
 		}
 		return nil
 	}
 	if err := check(); err != nil {
 		return err
-	}
-	if source == nil {
-		return dir.Remove(name)
 	}
 	perm := mode.Perm()
 	if old := t.real[rel]; old != nil {

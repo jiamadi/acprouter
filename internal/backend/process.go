@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"sync"
 
@@ -83,9 +82,13 @@ func Start(ctx context.Context, cwd string, b *Definition) (*Process, error) {
 	if len(b.Command) == 0 || b.Command[0] == "" {
 		return nil, fmt.Errorf("%s has no executable", b.ID)
 	}
+	cleanCwd := filepath.Clean(cwd)
 	ctx, cancel := context.WithCancel(ctx)
-	cmd := exec.CommandContext(ctx, b.Command[0], b.Command[1:]...)
-	cmd.Dir = filepath.Clean(cwd)
+	cmd, err := newProcessCommand(ctx, cleanCwd, b.Command)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	cmd.Stderr = os.Stderr
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -104,7 +107,7 @@ func Start(ctx context.Context, cwd string, b *Definition) (*Process, error) {
 		cancel()
 		return nil, err
 	}
-	return &Process{Peer: acp.NewPeer(stdout, stdin), Context: ctx, cancel: cancel, stop: func() { _ = cmd.Process.Kill() }, wait: cmd.Wait, stdin: stdin, stdout: stdout}, nil
+	return &Process{Peer: acp.NewPeer(stdout, stdin), Context: ctx, cancel: cancel, stop: func() { _ = killProcessGroup(cmd.Process) }, wait: cmd.Wait, stdin: stdin, stdout: stdout}, nil
 }
 
 // startEmbedded connects an ACP Peer to an in-process adapter over net.Pipe.

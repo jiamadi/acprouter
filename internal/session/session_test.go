@@ -1625,3 +1625,177 @@ func TestModelSwitchRecoversFromMissingNativeRollout(t *testing.T) {
 		})
 	}
 }
+
+func TestFailedPromptClearsPendingAndAllowsNextTurn(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cwd, store := t.TempDir(), session.Store(t.TempDir())
+
+	var mu sync.Mutex
+	failNext := true
+	var agyPrompts []string
+	var codexEvents, agyEvents []acp.Object
+
+	codexModel := acp.Raw([]acp.Object{{
+		"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"),
+		"currentValue": acp.Raw("gpt-5"),
+		"options":      acp.Raw([]map[string]string{{"value": "gpt-5", "name": "GPT-5"}}),
+	}})
+	agyModel := acp.Raw([]acp.Object{{
+		"id": acp.Raw("model"), "category": acp.Raw("model"), "type": acp.Raw("select"),
+		"currentValue": acp.Raw("gemini"),
+		"options":      acp.Raw([]map[string]string{{"value": "gemini", "name": "Gemini"}}),
+	}})
+
+	codexDef := backend.Definition{ID: "codex", Name: "Codex", Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+		peer := acp.NewPeer(in, out)
+		return peer.Read(func(msg acp.Message) {
+			params := acp.Decode[acp.Object](msg.Params)
+			switch msg.Method {
+			case "initialize":
+				peer.Reply(msg.ID, acp.Raw(acp.Object{
+					"protocolVersion":   acp.Raw(1),
+					"agentCapabilities": acp.Raw(map[string]bool{"loadSession": true}),
+				}), nil)
+			case "session/new":
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw("codex-thread"), "configOptions": codexModel}), nil)
+			case "session/load":
+				mu.Lock()
+				replay := slices.Clone(codexEvents)
+				mu.Unlock()
+				for _, ev := range replay {
+					sendHistoryTestEvent(peer, "codex-thread", ev)
+				}
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"configOptions": codexModel}), nil)
+			case "session/prompt":
+				mu.Lock()
+				shouldFail := failNext
+				failNext = false
+				mu.Unlock()
+				if shouldFail {
+					peer.Reply(msg.ID, nil, acp.Failure(-32603, "upstream prompt failure"))
+					return
+				}
+				blocks := acp.Decode[[]acp.Object](params["prompt"])
+				mu.Lock()
+				for _, b := range blocks {
+					codexEvents = append(codexEvents, acp.Object{"sessionUpdate": acp.Raw("user_message_chunk"), "content": acp.Raw(b)})
+				}
+				codexEvents = append(codexEvents, acp.Object{"sessionUpdate": acp.Raw("agent_message_chunk"), "content": acp.Raw(map[string]string{"type": "text", "text": "ok"})})
+				mu.Unlock()
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"stopReason": acp.Raw("end_turn")}), nil)
+			}
+		})
+	}}
+
+	agyDef := backend.Definition{ID: "antigravity", Name: "Antigravity", Run: func(_ context.Context, _ string, in io.Reader, out io.Writer) error {
+		peer := acp.NewPeer(in, out)
+		return peer.Read(func(msg acp.Message) {
+			params := acp.Decode[acp.Object](msg.Params)
+			switch msg.Method {
+			case "initialize":
+				peer.Reply(msg.ID, acp.Raw(acp.Object{
+					"protocolVersion":   acp.Raw(1),
+					"agentCapabilities": acp.Raw(map[string]bool{"loadSession": true}),
+				}), nil)
+			case "session/new":
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"sessionId": acp.Raw("agy-thread"), "configOptions": agyModel}), nil)
+			case "session/load":
+				mu.Lock()
+				replay := slices.Clone(agyEvents)
+				mu.Unlock()
+				for _, ev := range replay {
+					sendHistoryTestEvent(peer, "agy-thread", ev)
+				}
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"configOptions": agyModel}), nil)
+			case "session/prompt":
+				var sb strings.Builder
+				blocks := acp.Decode[[]acp.Object](params["prompt"])
+				mu.Lock()
+				for _, b := range blocks {
+					sb.WriteString(acp.Decode[string](b["text"]))
+					agyEvents = append(agyEvents, acp.Object{"sessionUpdate": acp.Raw("user_message_chunk"), "content": acp.Raw(b)})
+				}
+				agyEvents = append(agyEvents, acp.Object{"sessionUpdate": acp.Raw("agent_message_chunk"), "content": acp.Raw(map[string]string{"type": "text", "text": "agy-ok"})})
+				agyPrompts = append(agyPrompts, sb.String())
+				mu.Unlock()
+				peer.Reply(msg.ID, acp.Raw(acp.Object{"stopReason": acp.Raw("end_turn")}), nil)
+			}
+		})
+	}}
+
+	connect := func() (*acp.Peer, func()) {
+		in, out := net.Pipe()
+		deadline, _ := ctx.Deadline()
+		_ = in.SetDeadline(deadline)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer out.Close()
+			_ = session.Serve(ctx, out, out, []backend.Definition{codexDef, agyDef}, "codex", store, session.Options{
+				ModelCatalog: func(id string) json.RawMessage {
+					if id == "codex" {
+						return codexModel
+					}
+					return agyModel
+				},
+			})
+		}()
+		client := acp.NewPeer(in, in)
+		go func() { _ = client.Read(func(acp.Message) {}) }()
+		return client, func() {
+			_ = in.Close()
+			<-done
+		}
+	}
+
+	client, closeClient := connect()
+	call := func(p *acp.Peer, method string, params any) acp.Object {
+		t.Helper()
+		res, err := p.Call(ctx, method, acp.Raw(params))
+		if err != nil {
+			t.Fatalf("%s: %+v", method, err)
+		}
+		return acp.Decode[acp.Object](res)
+	}
+	call(client, "initialize", map[string]int{"protocolVersion": 1})
+	sid := acp.Decode[string](call(client, "session/new", map[string]string{"cwd": cwd})["sessionId"])
+
+	// First turn succeeds so Codex has an established turn.
+	failNext = false
+	call(client, "session/prompt", map[string]any{
+		"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "good-turn"}},
+	})
+
+	// Next turn fails inside backend session/prompt.
+	mu.Lock()
+	failNext = true
+	mu.Unlock()
+	if _, err := client.Call(ctx, "session/prompt", acp.Raw(map[string]any{
+		"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "failed-turn"}},
+	})); err == nil || !strings.Contains(err.Message, "upstream prompt failure") {
+		t.Fatalf("expected upstream prompt failure, got %+v", err)
+	}
+
+	// Retry on the same backend and after switching backends must both work without "previous turn status is unknown".
+	call(client, "session/prompt", map[string]any{
+		"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "retry-turn"}},
+	})
+	call(client, "session/set_config_option", map[string]string{"sessionId": sid, "configId": "acpcli/model", "value": "antigravity/gemini"})
+	call(client, "session/prompt", map[string]any{
+		"sessionId": sid, "prompt": []map[string]string{{"type": "text", "text": "after-switch"}},
+	})
+	closeClient()
+
+	// Reconnecting via session/load with the failed/cancelled turn in history must also succeed cleanly.
+	client2, closeClient2 := connect()
+	defer closeClient2()
+	call(client2, "initialize", map[string]int{"protocolVersion": 1})
+	_ = call(client2, "session/load", map[string]any{"sessionId": sid, "cwd": cwd, "mcpServers": []any{}})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(agyPrompts) != 1 || !strings.Contains(agyPrompts[0], "retry-turn") {
+		t.Fatalf("agyPrompts = %v", agyPrompts)
+	}
+}

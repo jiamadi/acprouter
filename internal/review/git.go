@@ -141,6 +141,85 @@ func (w *Workspace) gitWorkspace(rel string) *Workspace {
 	}
 }
 
+func innermostRepo[T any](repos map[string]T, rel string) (string, T, bool) {
+	var bestRepo string
+	var bestVal T
+	for repoRel, val := range repos {
+		if repoRel != "." && !strings.HasPrefix(rel, repoRel+string(filepath.Separator)) {
+			continue
+		}
+		if bestRepo == "" || len(repoRel) > len(bestRepo) {
+			bestRepo = repoRel
+			bestVal = val
+		}
+	}
+	if bestRepo == "" {
+		var zero T
+		return "", zero, false
+	}
+	return bestRepo, bestVal, true
+}
+
+func isGitHeadOrRefPath(rel string) bool {
+	return rel == filepath.Join(".git", "HEAD") ||
+		rel == filepath.Join(".git", "packed-refs") ||
+		strings.HasPrefix(rel, filepath.Join(".git", "refs")+string(filepath.Separator))
+}
+
+func gitOverlayRefChanged(upperGit, prevUpperGit map[string]fs.FileInfo) bool {
+	for rel, info := range upperGit {
+		if isGitHeadOrRefPath(rel) && !sameGitSnapshotEntry(prevUpperGit[rel], info) {
+			return true
+		}
+	}
+	for rel := range prevUpperGit {
+		if isGitHeadOrRefPath(rel) && upperGit[rel] == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Workspace) committedOverlayHeads(t *Turn) map[string]string {
+	var heads map[string]string
+	for repoRel, baseline := range t.git {
+		if baseline.realGit == nil {
+			continue
+		}
+		repo := w.gitWorkspace(repoRel)
+		upperGit, err := snapshotGit(filepath.Join(repo.upper, ".git"))
+		if err != nil || len(upperGit) == 0 || !gitOverlayRefChanged(upperGit, baseline.upperGit) {
+			continue
+		}
+		headCommit := gitHeadCommitAt(repo.source, filepath.Join(repo.Mount, ".git"))
+		if headCommit == "" || headCommit == baseline.headCommit {
+			continue
+		}
+		if heads == nil {
+			heads = make(map[string]string)
+		}
+		heads[repoRel] = headCommit
+	}
+	return heads
+}
+
+func (w *Workspace) isCommittedInHead(committedHeads map[string]string, rel string, data []byte) bool {
+	if len(committedHeads) == 0 {
+		return false
+	}
+	bestRepo, headCommit, ok := innermostRepo(committedHeads, rel)
+	if !ok {
+		return false
+	}
+	localRel := rel
+	if bestRepo != "." {
+		localRel = strings.TrimPrefix(rel, bestRepo+string(filepath.Separator))
+	}
+	repo := w.gitWorkspace(bestRepo)
+	blob, ok := gitCommittedBlob(repo.source, filepath.Join(repo.Mount, ".git"), headCommit, localRel)
+	return ok && bytes.Equal(data, blob)
+}
+
 func (w *Workspace) beginGit(real map[string]fs.FileInfo) (map[string]gitTurn, map[string][]byte, map[string]bool, error) {
 	var roots []string
 	for rel, info := range real {
@@ -290,6 +369,17 @@ func (w *Workspace) syncGit(t gitTurn, apply bool) error {
 		}
 	}
 
+	indexPath := filepath.Join(".git", "index")
+	if slices.Contains(changed, indexPath) && t.realGit[indexPath] != nil && upperGit[indexPath] != nil && upperGit[indexPath].Mode().IsRegular() {
+		upperIndex, err := gitIndexFile(w.source, filepath.Join(w.upper, indexPath))
+		if err == nil && bytes.Equal(upperIndex, t.index) {
+			changed = slices.DeleteFunc(changed, func(rel string) bool { return rel == indexPath })
+			if apply {
+				_ = os.Remove(filepath.Join(w.upper, indexPath))
+			}
+		}
+	}
+
 	if len(changed) == 0 && len(deletedTargets) == 0 {
 		return nil
 	}
@@ -348,7 +438,6 @@ func (w *Workspace) syncGit(t gitTurn, apply bool) error {
 	}
 	slices.Sort(deletionList)
 
-	indexPath := filepath.Join(".git", "index")
 	if apply && (slices.Contains(entries, indexPath) || slices.Contains(deletionList, indexPath)) {
 		if info, err := os.Lstat(filepath.Join(w.source, ".git")); err == nil && info.IsDir() {
 			root, err := os.OpenRoot(filepath.Join(w.source, ".git"))

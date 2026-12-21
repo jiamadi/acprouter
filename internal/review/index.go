@@ -15,7 +15,15 @@ import (
 // gitIndex captures staged paths, modes, object IDs, stages and index flags.
 // The stat cache fields may change when another client runs git status.
 func gitIndex(dir string) ([]byte, error) {
-	out, err := readGit(dir, "ls-files", "--stage", "--debug", "-z")
+	return gitIndexFile(dir, "")
+}
+
+func gitIndexFile(dir, indexFile string) ([]byte, error) {
+	var extraEnv []string
+	if indexFile != "" {
+		extraEnv = []string{"GIT_INDEX_FILE=" + indexFile}
+	}
+	out, err := readGitEnv(dir, extraEnv, "ls-files", "--stage", "--debug", "-z")
 	if err != nil {
 		return nil, fmt.Errorf("read Git index: %w", err)
 	}
@@ -48,6 +56,10 @@ func gitIndex(dir string) ([]byte, error) {
 }
 
 func readGit(dir string, args ...string) ([]byte, error) {
+	return readGitEnv(dir, nil, args...)
+}
+
+func readGitEnv(dir string, extraEnv []string, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", append([]string{"--no-optional-locks"}, args...)...)
@@ -57,15 +69,32 @@ func readGit(dir string, args ...string) ([]byte, error) {
 			cmd.Env = append(cmd.Env, variable)
 		}
 	}
+	cmd.Env = append(cmd.Env, extraEnv...)
 	return cmd.Output()
 }
 
 func gitHeadCommit(dir string) string {
-	out, err := readGit(dir, "rev-parse", "--verify", "HEAD")
+	return gitHeadCommitAt(dir, "")
+}
+
+func gitHeadCommitAt(workDir, gitDir string) string {
+	var extraEnv []string
+	if gitDir != "" {
+		extraEnv = []string{"GIT_DIR=" + gitDir}
+	}
+	out, err := readGitEnv(workDir, extraEnv, "rev-parse", "--verify", "HEAD")
 	if err != nil {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func gitCommittedBlob(workDir, gitDir, commit, rel string) ([]byte, bool) {
+	out, err := readGitEnv(workDir, []string{"GIT_DIR=" + gitDir}, "cat-file", "blob", commit+":"+filepath.ToSlash(rel))
+	if err != nil {
+		return nil, false
+	}
+	return out, true
 }
 
 func gitDirtyPaths(dir string) ([]string, error) {

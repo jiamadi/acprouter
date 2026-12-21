@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // Check verifies the environment prerequisites before enabling Review mode:
@@ -63,23 +66,46 @@ func openPlatformWorkspace(_ context.Context, cwd, real, key string) (*Workspace
 	if err != nil {
 		return nil, err
 	}
-	remove := w.close
+	var connID uint32
+	hasConnID := false
+	var mntSt syscall.Stat_t
+	if err := syscall.Stat(w.Mount, &mntSt); err == nil {
+		connID = unix.Minor(uint64(mntSt.Dev))
+		hasConnID = true
+	}
 	w.close = func() error {
+		if lockFile != nil {
+			defer lockFile.Close()
+		}
 		if err := server.Unmount(); err != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			_ = exec.CommandContext(ctx, unmount, "-uz", w.Mount).Run()
 			cancel()
 		}
-		server.Wait()
+		waitDone := make(chan struct{})
+		go func() {
+			server.Wait()
+			close(waitDone)
+		}()
+		select {
+		case <-waitDone:
+		case <-time.After(200 * time.Millisecond):
+			// A detached child (e.g. background language/worker server) can still pin
+			// the kernel FUSE connection after MNT_DETACH; abort it so /dev/fuse unblocks.
+			if hasConnID {
+				_ = os.WriteFile(fmt.Sprintf("/sys/fs/fuse/connections/%d/abort", connID), []byte("1"), 0)
+			}
+			select {
+			case <-waitDone:
+			case <-time.After(2 * time.Second):
+			}
+		}
 		parent, err := os.Stat(filepath.Dir(w.Mount))
 		current, statErr := os.Stat(w.Mount)
 		if err != nil || statErr != nil || !sameDevice(parent, current) {
-			if lockFile != nil {
-				_ = lockFile.Close()
-			}
 			return fmt.Errorf("could not unmount %s; overlay kept at %s", w.Mount, dir)
 		}
-		return remove()
+		return os.RemoveAll(dir)
 	}
 	ready = true
 	return w, nil

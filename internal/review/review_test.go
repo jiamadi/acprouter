@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -1388,8 +1389,7 @@ func TestOverlayCopyOnWriteIsolationAndOperations(t *testing.T) {
 	}
 
 	// Verify script execution directly from the FUSE mount works cleanly.
-	cmd := exec.Command("./exec.sh")
-	cmd.Dir = w.Mount
+	cmd := execInDir(w.Mount, "./exec.sh")
 	if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "ok-from-mount" {
 		t.Fatalf("exec inside mount = %q, %v", out, err)
 	}
@@ -1525,8 +1525,7 @@ func TestOverlayConcurrentAccessSpecialPathAndGoTest(t *testing.T) {
 
 	// Modify val.go in upper and run `go test` directly inside the FUSE mount (exercises compile + exec + mmap).
 	write(filepath.Join(w.Mount, "val.go"), "package cowtest\nfunc Val() int { return 2 }\n")
-	cmd := exec.Command("go", "test", ".")
-	cmd.Dir = w.Mount
+	cmd := execInDir(w.Mount, "go", "test", ".")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("go test inside mount failed: %v: %s", err, out)
 	}
@@ -1684,4 +1683,503 @@ func TestMacCloneIsolationAndRefresh(t *testing.T) {
 	if err := w.Finish(third, true, neverWrite); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestFinishRemovesDirectorySymlinkWithoutFollowingIt(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE passthrough of external links")
+	}
+	for _, replace := range []bool{false, true} {
+		t.Run(fmt.Sprintf("concurrent_replacement=%t", replace), func(t *testing.T) {
+			real := t.TempDir()
+			outside := t.TempDir()
+			target := filepath.Join(outside, "keep.txt")
+			if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(filepath.Join(real, "skills"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			rel := filepath.Join("skills", "tv")
+			link := filepath.Join(real, rel)
+			if err := os.Symlink(outside, link); err != nil {
+				t.Fatal(err)
+			}
+			w := openWorkspace(t, real)
+			turn, err := w.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(filepath.Join(w.Mount, "skills")); err != nil {
+				t.Fatal(err)
+			}
+			if replace {
+				newLink := filepath.Join(real, "replacement")
+				if err := os.Symlink(outside, newLink); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(newLink, link); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err = w.Finish(turn, true, func(path, _ string) error {
+				t.Fatalf("unexpected text writeback for %s", path)
+				return nil
+			})
+			if replace {
+				if err == nil || !strings.Contains(err.Error(), "workspace changed during the prompt") {
+					t.Fatalf("expected conflict for replacement symlink, got %v", err)
+				}
+				if got, err := os.Readlink(link); err != nil || got != outside {
+					t.Fatalf("replacement symlink = %q, %v", got, err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := os.Lstat(link); !errors.Is(err, fs.ErrNotExist) {
+					t.Fatalf("expected symlink removed, got %v", err)
+				}
+			}
+			if contents, err := os.ReadFile(target); err != nil || string(contents) != "keep" {
+				t.Fatalf("symlink target changed: %q, %v", contents, err)
+			}
+		})
+	}
+}
+
+func TestFinishAcceptsAlreadyAppliedDeletion(t *testing.T) {
+	for _, change := range []string{"file removed", "parent removed", "parent replaced with symlink"} {
+		t.Run(change, func(t *testing.T) {
+			real := t.TempDir()
+			dir := filepath.Join(real, "skills")
+			rel := filepath.Join("skills", "tv")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(real, rel), []byte("original"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			w := openWorkspace(t, real)
+			turn, err := w.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(w.Mount, rel)); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(real, rel)); err != nil {
+				t.Fatal(err)
+			}
+			if change != "file removed" {
+				if err := os.Remove(dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if change == "parent replaced with symlink" {
+				outside := t.TempDir()
+				target := filepath.Join(outside, "tv")
+				if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(outside, dir); err != nil {
+					t.Fatal(err)
+				}
+				defer func() {
+					if data, err := os.ReadFile(target); err != nil || string(data) != "keep" {
+						t.Fatalf("external target changed: %q, %v", data, err)
+					}
+				}()
+			}
+			err = w.Finish(turn, true, func(path, _ string) error {
+				t.Fatalf("unexpected text writeback for %s", path)
+				return nil
+			})
+			if change == "parent replaced with symlink" {
+				if err == nil {
+					t.Fatal("expected the replacement symlink to be rejected")
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestFinishSynchronizesOversizedTextWithoutReview(t *testing.T) {
+	real := t.TempDir()
+	w := openWorkspace(t, real)
+
+	turn1, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rel := filepath.Join("tool", "codekb", "out", "knowledge.jsonl")
+	mountFile := filepath.Join(w.Mount, rel)
+	if err := os.MkdirAll(filepath.Dir(mountFile), 0755); err != nil {
+		t.Fatal(err)
+	}
+	large := bytes.Repeat([]byte(`{"k":"v"}`+"\n"), review.MaxTextSize/10+100)
+	if len(large) <= review.MaxTextSize {
+		t.Fatalf("expected oversized test payload > %d, got %d", review.MaxTextSize, len(large))
+	}
+	if err := os.WriteFile(mountFile, large, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Finish(turn1, true, func(path, _ string) error {
+		t.Fatalf("unexpected Zed review writeback for oversized file %s", path)
+		return nil
+	}); err != nil {
+		t.Fatalf("Finish failed for oversized text: %v", err)
+	}
+	realFile := filepath.Join(real, rel)
+	if got, err := os.ReadFile(realFile); err != nil || !bytes.Equal(got, large) {
+		t.Fatalf("real oversized writeback mismatch: len=%d err=%v", len(got), err)
+	}
+
+	// Turn 2: concurrent modification on an oversized text file keeps the overlay copy and reports conflict.
+	turn2, err := w.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(mountFile, append(bytes.Clone(large), []byte("agent\n")...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(realFile, append(bytes.Clone(large), []byte("external\n")...), 0644); err != nil {
+		t.Fatal(err)
+	}
+	err = w.Finish(turn2, true, func(path, _ string) error {
+		t.Fatalf("unexpected writeback on conflict: %s", path)
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "workspace changed during the prompt; overlay copy kept") {
+		t.Fatalf("expected concurrent change error on oversized text, got %v", err)
+	}
+	if got, err := os.ReadFile(realFile); err != nil || !bytes.HasSuffix(got, []byte("external\n")) {
+		t.Fatalf("real oversized file overwritten on conflict: err=%v", err)
+	}
+}
+
+func execInDir(dir, name string, args ...string) *exec.Cmd {
+	// Enter dir after execve so pre-exec chdir inside Go's fork never triggers FUSE
+	// lookups while the test process's FUSE goroutines are paused under -race.
+	shArgs := append([]string{"-c", `cd -- "$1" && shift && exec "$@"`, "sh", dir, name}, args...)
+	cmd := exec.Command("/bin/sh", shArgs...)
+	cmd.Dir = os.TempDir()
+	return cmd
+}
+
+func TestWorkspaceCloseUnblocksWhenDetachedProcessHoldsMount(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE mount")
+	}
+	real := t.TempDir()
+	key := "detached-holder-" + filepath.Base(real)
+	w, err := review.OpenKeyed(context.Background(), real, key)
+	if err != nil {
+		t.Skipf("review workspace unavailable: %v", err)
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = w.Close()
+		}
+	}()
+
+	cmd := execInDir(w.Mount, "sh", "-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!")
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("spawn detached sleep in mount: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(out)))
+	if err != nil {
+		t.Fatalf("parse detached pid %q: %v", out, err)
+	}
+	t.Cleanup(func() {
+		if proc, err := os.FindProcess(pid); err == nil {
+			_ = proc.Kill()
+		}
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- w.Close()
+	}()
+	select {
+	case err := <-done:
+		closed = true
+		if err != nil {
+			t.Fatalf("Close with detached mount holder failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close deadlocked while detached process held FUSE mount")
+	}
+
+	reopened, err := review.OpenKeyed(context.Background(), real, key)
+	if err != nil {
+		t.Fatalf("reopen same key after Close failed: %v", err)
+	}
+	if err := reopened.Close(); err != nil {
+		t.Fatalf("close reopened workspace: %v", err)
+	}
+}
+
+func TestFinishIgnoresMountGitStatusStatCacheOnExternalIndexOrHeadChange(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	for _, tc := range []struct {
+		name           string
+		externalChange func(t *testing.T, realRepo string)
+		agentStage     bool
+		wantErr        string
+		wantRealStatus string
+	}{
+		{
+			name: "external staged change after mount git status",
+			externalChange: func(t *testing.T, realRepo string) {
+				if err := os.WriteFile(filepath.Join(realRepo, "go.mod"), []byte("module example.com/v2\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(realRepo, "add", "go.mod")
+			},
+			wantRealStatus: "M  go.mod",
+		},
+		{
+			name: "external commit after mount git status",
+			externalChange: func(t *testing.T, realRepo string) {
+				if err := os.WriteFile(filepath.Join(realRepo, "go.mod"), []byte("module example.com/v2\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(realRepo, "add", "go.mod")
+				runGit(realRepo, "commit", "-m", "bump module")
+			},
+			wantRealStatus: "",
+		},
+		{
+			name: "real staging in mount still conflicts with external staging",
+			externalChange: func(t *testing.T, realRepo string) {
+				if err := os.WriteFile(filepath.Join(realRepo, "external.txt"), []byte("real"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(realRepo, "add", "external.txt")
+			},
+			agentStage: true,
+			wantErr:    "staged entries changed",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			nested := filepath.Join(root, "tv60http-a")
+			if err := os.Mkdir(nested, 0700); err != nil {
+				t.Fatal(err)
+			}
+			runGit(nested, "init", "-b", "main")
+			if err := os.WriteFile(filepath.Join(nested, "go.mod"), []byte("module example.com/v1\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			runGit(nested, "add", "go.mod")
+			runGit(nested, "commit", "-m", "init")
+
+			w := openWorkspace(t, root)
+			mounted := filepath.Join(w.Mount, "tv60http-a")
+			turn, err := w.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			// Read-only git status inside FUSE rewrites .git/index stat cache in upper because st_dev/st_ino differ.
+			_ = runGit(mounted, "status")
+			if tc.agentStage {
+				if err := os.WriteFile(filepath.Join(mounted, "agent.txt"), []byte("agent"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				runGit(mounted, "add", "agent.txt")
+			}
+
+			tc.externalChange(t, nested)
+
+			err = w.Finish(turn, true, func(path, _ string) error { return nil })
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Finish error = %v, want substring %q", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Finish failed unexpectedly: %v", err)
+			}
+			if got := runGit(nested, "status", "--short"); got != tc.wantRealStatus {
+				t.Fatalf("real git status = %q, want %q", got, tc.wantRealStatus)
+			}
+			if got := runGit(mounted, "status", "--short"); got != tc.wantRealStatus {
+				t.Fatalf("mounted git status after Finish = %q, want %q", got, tc.wantRealStatus)
+			}
+		})
+	}
+}
+
+func TestFinishWritesCommittedFilesDirectlyWithoutReviewCallback(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("requires Linux FUSE semantics")
+	}
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git required")
+	}
+	runGit := func(dir string, args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir, "-c", "user.name=Test", "-c", "user.email=test@example.com"}, args...)...)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	t.Run("committed files sync directly while uncommitted file stays in review", func(t *testing.T) {
+		root := t.TempDir()
+		nested := filepath.Join(root, "tv60http-a")
+		callbackRel := filepath.Join("internal", "component", "rewardedvip", "callback.go")
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(nested, callbackRel)), 0755); err != nil {
+			t.Fatal(err)
+		}
+		runGit(nested, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(nested, callbackRel), []byte("package rewardedvip\nvar _ = \"\"\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(nested, "add", callbackRel)
+		runGit(nested, "commit", "-m", "init")
+		// Leave a broken dirty edit in real disk before the commit turn starts.
+		if err := os.WriteFile(filepath.Join(nested, callbackRel), []byte("package rewardedvip\nvar _ = req.Versionreq.Version\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		w := openWorkspace(t, root)
+		mounted := filepath.Join(w.Mount, "tv60http-a")
+		turn, err := w.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		fixed := "package rewardedvip\nvar _ = req.Version\n"
+		if err := os.WriteFile(filepath.Join(mounted, callbackRel), []byte(fixed), 0644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(mounted, "new.go"), []byte("package main\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(mounted, "add", callbackRel, "new.go")
+		runGit(mounted, "commit", "-m", "fix version")
+		if err := os.WriteFile(filepath.Join(mounted, "notes.md"), []byte("uncommitted\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var reviewWrites []string
+		err = w.Finish(turn, true, func(path, content string) error {
+			reviewWrites = append(reviewWrites, path)
+			return os.WriteFile(path, []byte(content), 0644)
+		})
+		if err != nil {
+			t.Fatalf("Finish failed: %v", err)
+		}
+		wantReview := filepath.Join(nested, "notes.md")
+		if len(reviewWrites) != 1 || reviewWrites[0] != wantReview {
+			t.Fatalf("review writes = %v, want only [%s]", reviewWrites, wantReview)
+		}
+		if got, err := os.ReadFile(filepath.Join(nested, callbackRel)); err != nil || string(got) != fixed {
+			t.Fatalf("real callback.go = %q, err=%v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Join(nested, "new.go")); err != nil || string(got) != "package main\n" {
+			t.Fatalf("real new.go = %q, err=%v", got, err)
+		}
+		if status := runGit(nested, "status", "--porcelain"); status != "?? notes.md" {
+			t.Fatalf("real git status = %q, want %q", status, "?? notes.md")
+		}
+	})
+
+	t.Run("post-commit edit still goes to review", func(t *testing.T) {
+		root := t.TempDir()
+		runGit(root, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("v1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(root, "add", "app.go")
+		runGit(root, "commit", "-m", "init")
+
+		w := openWorkspace(t, root)
+		turn, err := w.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(w.Mount, "app.go"), []byte("v2\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(w.Mount, "add", "app.go")
+		runGit(w.Mount, "commit", "-m", "v2")
+		if err := os.WriteFile(filepath.Join(w.Mount, "app.go"), []byte("v3\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		var reviewWrites []string
+		err = w.Finish(turn, true, func(path, content string) error {
+			reviewWrites = append(reviewWrites, path)
+			return os.WriteFile(path, []byte(content), 0644)
+		})
+		if err != nil {
+			t.Fatalf("Finish failed: %v", err)
+		}
+		if len(reviewWrites) != 1 || reviewWrites[0] != filepath.Join(root, "app.go") {
+			t.Fatalf("review writes = %v, want app.go", reviewWrites)
+		}
+	})
+
+	t.Run("review callback error leaves committed file and real git untouched", func(t *testing.T) {
+		root := t.TempDir()
+		runGit(root, "init", "-b", "main")
+		if err := os.WriteFile(filepath.Join(root, "app.go"), []byte("v1\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(root, "add", "app.go")
+		runGit(root, "commit", "-m", "init")
+		initHead := runGit(root, "rev-parse", "HEAD")
+
+		w := openWorkspace(t, root)
+		turn, err := w.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(w.Mount, "app.go"), []byte("v2\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+		runGit(w.Mount, "add", "app.go")
+		runGit(w.Mount, "commit", "-m", "v2")
+		if err := os.WriteFile(filepath.Join(w.Mount, "notes.md"), []byte("pending\n"), 0644); err != nil {
+			t.Fatal(err)
+		}
+
+		err = w.Finish(turn, true, func(path, content string) error {
+			return errors.New("client rejected write")
+		})
+		if err == nil || !strings.Contains(err.Error(), "client rejected write") {
+			t.Fatalf("Finish error = %v, want client rejected write", err)
+		}
+		if got, err := os.ReadFile(filepath.Join(root, "app.go")); err != nil || string(got) != "v1\n" {
+			t.Fatalf("real app.go = %q, err=%v, want v1", got, err)
+		}
+		if got := runGit(root, "rev-parse", "HEAD"); got != initHead {
+			t.Fatalf("real HEAD = %s, want %s", got, initHead)
+		}
+	})
 }

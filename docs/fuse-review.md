@@ -2,7 +2,7 @@
 
 [English](fuse-review.md) | [简体中文](fuse-review.zh-CN.md)
 
-Review isolatesisolates agentagent filefile changeschanges inin a per-session copy-on-write workspaceworkspace andand sends text editsedits back to Zed’’s **Review Changes** panel. LinuxLinux usesuses anan in-processin-process FUSEFUSE mount.mount. macOSmacOS usesuses aa nativenative APFSAPFS cloneclone.
+Review isolates agent file changes in a per-session copy-on-write workspace and sends text edits back to Zed’s **Review Changes** panel. Linux uses an in-process FUSE mount. macOS uses a native APFS clone.
 
 ## 1. Prerequisites & Platform Support
 
@@ -25,10 +25,6 @@ command -v fusermount3
   2. Inside WSL2, install `fuse3` (`sudo apt update && sudo apt install -y fuse3`), Go, and your backend CLIs (`codex`, `claude`, `cursor`, etc.).
   3. Keep repositories inside the **WSL2 Linux filesystem** (e.g. `~/code/repo`) rather than `/mnt/c/...` to avoid 9P performance penalties and NTFS permission/locking differences.
   4. Build and run `acp-router daemon` inside WSL2, and open the repository from Windows Zed via **Zed WSL Remote** (direct native-Windows `C:\...` folders bridged with `wsl.exe` without WSL Remote are not currently supported because Windows ↔ `/mnt/<drive>` path translation is not implemented).
-- **macOS**: Use a project on APFS and build with the Apple Command Line Tools installed (`CGO_ENABLED=1 make build`). The clone needs a writable temporary directory outside the project on the same volume. The router uses the system temporary directory when possible, then tries the project’s parent. No FUSE driver is required.
-- **Native Windows**: Review requires WSL2.
-
-On macOS, regular files are cloned with `clonefile`. FSEvents records external changes and the router refreshes untouched paths before the next prompt. A metadata scan catches pending or dropped events. An active prompt sees its private copy through the end of the turn. Conflicting drafts stay in the clone. `.git`, `node_modules` and `.venv` are cloned initially and excluded from incremental refresh. Git metadata edits stay in the clone. Links that resolve within the project are retargeted inside the clone. External or unresolved links and Git worktree pointers are omitted. Review isolates the project working directory and does not sandbox shell commands.
 - **macOS**: Use a project on APFS and run `make build` with the Apple Command Line Tools installed. When the SDK is unavailable, the default build warns and produces a binary for ordinary mode. Set `CGO_ENABLED=1 make build` to require the FSEvents build and surface toolchain errors. The clone needs a writable temporary directory outside the project on the same volume. The router uses the system temporary directory when possible, then tries the project’s parent. No FUSE driver is required.
 - **Native Windows**: Review requires WSL2.
 
@@ -58,7 +54,7 @@ In Zed `settings.json`:
 
 You can also pass `connect --review=false` to disable Review for a specific connection even if `daemon --review` is enabled.
 
-## 3. How Linux FUSELinux FUSE Works
+## 3. How Linux FUSE Works
 
 `internal/review` embeds an in-process copy-on-write (COW) FUSE filesystem built on `go-fuse/v2` instead of shelling out to `fuse-overlayfs`:
 
@@ -75,6 +71,7 @@ In-Process COW FUSE Mount (workspace.Mount, process cwd)
        ▼
 Turn Finish (diff upper vs baseline)
        ├── UTF-8 text edits (<= 8 MiB) ──▶ fs/write_text_file ──▶ Zed Review Changes
+       ├── Files committed in new HEAD / Binary / >8 MiB ──▶ synced directly with baseline concurrency guards
        ├── Overlapping text conflicts ──▶ unified .patch in temp dir (manual git apply)
        └── .git updates (git add / commit) ──▶ synced back with baseline & symlink guards
 ```
@@ -84,11 +81,11 @@ Turn Finish (diff upper vs baseline)
 Standard sessions share one backend process per provider via `internal/pool`. Review sessions intentionally bypass the pool and launch one dedicated backend process per active backend session (`internal/daemon/service.go`):
 1. Many backend tools and spawned shell commands rely on the **OS process working directory (`cwd`)**, which can only point to a single mount per process.
 2. Review rewrites `initialize` capabilities (`fs.readTextFile`, `fs.writeTextFile`, `terminal: false`) and intercepts file callbacks per session.
-3. The router cleans upThe router cleans up the FUSE mountmount oror APFSAPFS clone afterclone after the session’’s backend process exits.
+3. The router cleans up the FUSE mount or APFS clone after the session’s backend process exits.
 
 ## 4. Writeback Rules & Patch Fallback
 
-- **Supported writebacks**: Regular UTF-8 text files up to **8 MiB** (`review.MaxTextSize`) go through `fs/write_text_file`, with non-overlapping concurrent edits auto-merged via `git merge-file`. Binary file updates sync directly. Linux also synchronizessync directly. Linux also synchronizes `.git` changes. Existing file permissions are preserved, and symlinks require manual handling.
+- **Supported writebacks**: Regular UTF-8 text files up to **8 MiB** (`review.MaxTextSize`) go through `fs/write_text_file`, with non-overlapping concurrent edits auto-merged via `git merge-file`. On Linux, if a turn advances or switches `HEAD` (such as `git commit` or `git switch`) and a file matches the new `HEAD` blob, it bypasses the diff panel just like files exceeding **8 MiB** and binary updates, syncing directly alongside `.git` with baseline concurrency checks. Existing file permissions are preserved. Deleting an unchanged symlink removes the link itself and preserves its target.
 - **Deletions and renames**: Deleted files (including the old path of a rename) are removed directly from the workspace when unchanged externally, leaving no 0-byte placeholder files. Overlapping concurrent text edits produce a patch for manual review:
 
 ```sh
