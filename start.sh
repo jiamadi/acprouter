@@ -10,6 +10,9 @@ history="${ACPCLI_HISTORY:-reference}"
 # 预热后端：留空关闭，或填逗号分隔的列表，例如 codex,cursor。
 prewarm="${ACPCLI_PREWARM-codex,cursor,antigravity,workbuddy}"
 
+# Review 隔离模式默认开关：true 或 false；客户端 connect --review/--review=false 可单独覆盖。
+review="${ACPCLI_REVIEW:-false}"
+
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
 config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
@@ -110,11 +113,11 @@ stop_existing
 
 if command -v setsid >/dev/null 2>&1; then
     nohup setsid ./bin/acp-router \
-        daemon --approval "$approval" --history "$history" --prewarm "$prewarm" "$@" \
+        daemon --approval "$approval" --history "$history" --prewarm "$prewarm" --review="$review" "$@" \
         </dev/null >>"$log_file" 2>&1 &
 else
     nohup ./bin/acp-router \
-        daemon --approval "$approval" --history "$history" --prewarm "$prewarm" "$@" \
+        daemon --approval "$approval" --history "$history" --prewarm "$prewarm" --review="$review" "$@" \
         </dev/null >>"$log_file" 2>&1 &
 fi
 daemon_pid=$!
