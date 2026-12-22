@@ -15,7 +15,11 @@ review="${ACPCLI_REVIEW:-false}"
 
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 
-config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+# Match Go's os.UserConfigDir() for the daemon and connect defaults.
+case "$OSTYPE" in
+    darwin*) config_home="$HOME/Library/Application Support" ;;
+    *)       config_home="${XDG_CONFIG_HOME:-$HOME/.config}" ;;
+esac
 state_dir="${ACPCLI_STATE_DIR:-$config_home/acpcli/sessions}"
 socket="${ACPCLI_SOCKET:-$(dirname -- "$state_dir")/daemon.sock}"
 
@@ -25,10 +29,18 @@ pid_file="logs/daemon.pid"
 
 find_socket_pids() {
     local target="$1"
-    if command -v ss >/dev/null 2>&1; then
-        ss -H -xlp 2>/dev/null | awk -v sock="$target" '
-            $5 == sock {
+    if [[ "$OSTYPE" != darwin* ]] && command -v ss >/dev/null 2>&1; then
+        ss -H -xlp 2>/dev/null | ACPCLI_LOOKUP_SOCKET="$target" awk '
+            BEGIN { sock = ENVIRON["ACPCLI_LOOKUP_SOCKET"] }
+            {
                 line = $0
+                # Skip the four columns before the local address; the address can contain spaces.
+                for (i = 0; i < 4; i++) sub(/^[[:space:]]*[^[:space:]]+/, "", line)
+                sub(/^[[:space:]]+/, "", line)
+                if (substr(line, 1, length(sock)) != sock) next
+                line = substr(line, length(sock) + 1)
+                # Require the local inode, wildcard peer, and process list after the exact path.
+                if (!sub(/^[[:space:]]+[0-9]+[[:space:]]+\*[[:space:]]+[0-9]+[[:space:]]+users:/, "", line)) next
                 while (match(line, /pid=[0-9]+/)) {
                     pid = substr(line, RSTART + 4, RLENGTH - 4)
                     print pid
@@ -138,5 +150,5 @@ for _ in $(seq 1 50); do
     sleep 0.1
 done
 
-echo "acp-router daemon did not create socket within timeout; check $log_file" >&2
+echo "acp-router daemon did not create socket within timeout (socket=$socket); check $log_file" >&2
 exit 1

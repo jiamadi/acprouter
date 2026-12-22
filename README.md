@@ -75,6 +75,11 @@ bash start.sh
 ACPCLI_HISTORY=archive ACPCLI_PREWARM=codex bash start.sh
 ```
 
+The script works with the Bash 3.2 shipped on macOS and with Bash on Linux/WSL2.
+The default socket is `~/Library/Application Support/acpcli/daemon.sock` on macOS
+and `${XDG_CONFIG_HOME:-$HOME/.config}/acpcli/daemon.sock` on Linux/WSL2. If you
+override `ACPCLI_SOCKET` or `ACPCLI_STATE_DIR`, use the same setting for `connect`.
+
 Wait until `logs/acpcli.log` shows `daemon listening`.
 
 ### 3. Configure Zed

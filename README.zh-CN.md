@@ -75,6 +75,11 @@ bash start.sh
 ACPCLI_HISTORY=archive ACPCLI_PREWARM=codex bash start.sh
 ```
 
+脚本兼容 macOS 自带的 Bash 3.2，也可在 Linux/WSL2 的 Bash 上运行。
+macOS 的默认 socket 是 `~/Library/Application Support/acpcli/daemon.sock`，
+Linux/WSL2 则是 `${XDG_CONFIG_HOME:-$HOME/.config}/acpcli/daemon.sock`。
+如果覆盖了 `ACPCLI_SOCKET` 或 `ACPCLI_STATE_DIR`，`connect` 也要使用相同设置。
+
 看到 `logs/acpcli.log` 中输出 `daemon listening` 后即可连接。
 
 ### 3. 配置 Zed
