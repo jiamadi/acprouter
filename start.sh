@@ -75,27 +75,25 @@ stop_pid() {
 }
 
 stop_existing() {
-    local -A seen=()
-    local pids=()
+    # macOS ships Bash 3.2, which does not support associative arrays.
+    local -a pids=()
     local pid
 
     if [[ -f "$pid_file" ]]; then
         pid="$(tr -d '[:space:]' < "$pid_file" 2>/dev/null || true)"
         if [[ -n "$pid" ]] && is_daemon_pid "$pid"; then
-            seen["$pid"]=1
             pids+=("$pid")
         fi
     fi
 
     while IFS= read -r pid; do
-        [[ -n "$pid" && -z "${seen[$pid]:-}" ]] || continue
+        [[ "$pid" =~ ^[1-9][0-9]*$ && " ${pids[*]:-} " != *" $pid "* ]] || continue
         if kill -0 "$pid" 2>/dev/null; then
-            seen["$pid"]=1
             pids+=("$pid")
         fi
     done < <(find_socket_pids "$socket")
 
-    if (( ${#pids[@]} > 0 )); then
+    if [[ -n "${pids[0]:-}" ]]; then
         echo "stopping existing daemon (pid: ${pids[*]})..."
         for pid in "${pids[@]}"; do
             stop_pid "$pid"
